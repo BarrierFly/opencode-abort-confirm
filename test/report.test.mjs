@@ -1,0 +1,99 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+
+import { applyContext, isTrigger, reportChildID } from "../src/report.ts"
+import { MARKER, TRIGGER_TEXT } from "../src/shared.ts"
+import { strings } from "../src/strings.ts"
+
+const placeholder = strings("en").placeholder
+const user = (id, content, metadata) => ({ id, role: "user", content, metadata })
+const report = (childID, state = "error") =>
+  user(`msg_${childID}`, `<background-result kind="subagent" sessionID="${childID}" state="${state}">failed</background-result>`, {
+    source: "subagent",
+    childID,
+    agent: "general",
+    state,
+  })
+const trigger = (id) => user(id, TRIGGER_TEXT, { [MARKER]: { trigger: true } })
+
+test("recognises the plugin's own triggers", () => {
+  assert.equal(isTrigger(trigger("msg_t")), true)
+  assert.equal(isTrigger(user("msg_a", TRIGGER_TEXT)), false)
+  assert.equal(isTrigger(user("msg_b", "x", { [MARKER]: { decision: "continue" } })), false)
+  assert.equal(isTrigger({ role: "user" }), false)
+})
+
+test("recognises subagent reports by their metadata", () => {
+  assert.equal(reportChildID(report("ses_child")), "ses_child")
+  assert.equal(reportChildID(user("msg_a", "<background-result>", { source: "shell" })), undefined)
+  assert.equal(reportChildID(user("msg_b", "text", { source: "subagent" })), undefined)
+  assert.equal(reportChildID(user("msg_c", "text")), undefined)
+})
+
+test("leaves an untouched context alone", () => {
+  const messages = [user("msg_u", "prompt"), { id: "msg_a", role: "assistant", content: [{ type: "text", text: "hi" }] }]
+  assert.equal(applyContext(messages, new Set(), placeholder), undefined)
+  assert.equal(applyContext(messages, new Set(["ses_x"]), placeholder), undefined)
+})
+
+test("strips triggers so the model sees the request that failed", () => {
+  const messages = [user("msg_u", "prompt"), { id: "msg_a", role: "assistant", content: [] }, trigger("msg_t")]
+  const result = applyContext(messages, new Set(), placeholder)
+  assert.equal(result.length, 2)
+  assert.equal(result[1].id, "msg_a")
+})
+
+test("sets aside the report of a deferred child for the step it triggers", () => {
+  const messages = [user("msg_u", "prompt"), { id: "msg_a", role: "assistant", content: "waiting" }, report("ses_child")]
+  const result = applyContext(messages, new Set(["ses_child"]), placeholder)
+  assert.equal(result.length, 3)
+  assert.equal(result[2].content, placeholder)
+  assert.equal(result[2].metadata.childID, "ses_child")
+  assert.equal(messages[2].content.includes("background-result"), true)
+})
+
+test("shows the report of a child that was not deferred", () => {
+  const messages = [user("msg_u", "prompt"), report("ses_child")]
+  assert.equal(applyContext(messages, new Set(["ses_other"]), placeholder), undefined)
+})
+
+test("shows a deferred report once later input exists", () => {
+  const messages = [report("ses_child"), user("msg_u", "next prompt")]
+  assert.equal(applyContext(messages, new Set(["ses_child"]), placeholder), undefined)
+})
+
+test("sets aside the trailing run of deferred reports", () => {
+  const messages = [report("ses_a"), report("ses_b"), report("ses_c")]
+  const result = applyContext(messages, new Set(["ses_a", "ses_c"]), placeholder)
+  // ses_b is not deferred and the parent will act on it, so what precedes it is shown too.
+  assert.ok(result[0].content.includes("background-result"))
+  assert.ok(result[1].content.includes("background-result"))
+  assert.equal(result[2].content, placeholder)
+  assert.equal(result.length, 3)
+})
+
+test("sets aside two deferred reports that arrive together", () => {
+  const messages = [user("msg_u", "prompt"), report("ses_a"), report("ses_b")]
+  const result = applyContext(messages, new Set(["ses_a", "ses_b"]), placeholder)
+  assert.equal(result.length, 3)
+  assert.equal(result[0].content, "prompt")
+  assert.equal(result[1].content, placeholder)
+  assert.equal(result[2].content, placeholder)
+})
+
+test("sets aside a cancelled report of a deferred child as well", () => {
+  const messages = [report("ses_child", "cancelled")]
+  const result = applyContext(messages, new Set(["ses_child"]), placeholder)
+  assert.equal(result[0].content, placeholder)
+})
+
+test("a trigger in front of a deferred report is stripped before the tail is examined", () => {
+  const messages = [report("ses_child"), trigger("msg_t")]
+  const result = applyContext(messages, new Set(["ses_child"]), placeholder)
+  assert.equal(result.length, 1)
+  assert.equal(result[0].content, placeholder)
+})
+
+test("handles an empty context", () => {
+  assert.deepEqual(applyContext([], new Set(["ses_child"]), placeholder), undefined)
+})

@@ -1,0 +1,117 @@
+/**
+ * opencode-abort-confirm — server entry.
+ *
+ * When a session of any agent (main or subagent) is about to abort with an
+ * error, this plugin holds it and asks the user what to do: continue as-is,
+ * continue on another model, or stop. A subagent that stops may report back
+ * to its parent session as usual, or not. See README.md for the behaviour
+ * and its limits.
+ */
+
+import { Plugin } from "@opencode/plugin"
+
+import { createController } from "./controller.ts"
+import { resolveConfig } from "./config.ts"
+import { EVENT_TYPES, PLUGIN_ID } from "./shared.ts"
+import { strings } from "./strings.ts"
+import type { ContextEvent, DomainEvent, FormDomain, RetryEvent, SessionDomain } from "./types.ts"
+
+const LOG_PREFIX = PLUGIN_ID
+
+interface Disposable {
+  dispose?: () => unknown
+}
+
+export default Plugin.define({
+  id: PLUGIN_ID,
+
+  async setup(ctx) {
+    const { config, warnings } = resolveConfig(ctx?.options)
+    const log = (message: string) => console.error(`${LOG_PREFIX}: ${message}`)
+    for (const warning of warnings) log(warning)
+    if (!config.enabled) return
+    if (typeof ctx?.session?.form?.create !== "function" || typeof ctx?.session?.hook !== "function") {
+      // Session forms arrived after 2.2; without them there is nothing to ask with.
+      log("session forms or hooks are not available in this OpenCode version; the plugin stays inactive (OpenCode 2.6.x is required)")
+      return
+    }
+
+    const controller = createController({
+      config,
+      strings: strings(config.language),
+      session: ctx.session as unknown as SessionDomain & { readonly form: FormDomain },
+      ...(ctx.location?.directory ? { directory: ctx.location.directory } : {}),
+      log,
+    })
+
+    const registrations: Disposable[] = []
+    async function register(name: string, callback: (event: any) => Promise<void> | void): Promise<void> {
+      try {
+        const registration = await ctx.session.hook(name as any, async (event: any) => {
+          try {
+            await callback(event)
+          } catch (error) {
+            // A hook that fails must leave OpenCode's own decision in place.
+            log(`${name} hook failed: ${describe(error)}`)
+          }
+        })
+        if (registration) registrations.push(registration as Disposable)
+      } catch (error) {
+        log(`could not register the ${name} hook: ${describe(error)}`)
+      }
+    }
+
+    // The hold: asks before the step gives up.
+    await register("retry", (event) => controller.handleRetry(event as RetryEvent))
+    // Strips the plugin's resume triggers and sets aside deferred subagent reports.
+    await register("context", (event) => controller.handleContext(event as ContextEvent))
+    await register("compaction", (event) => controller.handleContext(event as ContextEvent))
+
+    // The reactive path, form replies and the signals that unblock a hold.
+    const abort = new AbortController()
+    let loop: Promise<void> | undefined
+    if (typeof ctx?.event?.subscribe === "function") {
+      try {
+        const iterator = ctx.event.subscribe({
+          types: [...EVENT_TYPES] as any,
+          signal: abort.signal,
+        })
+        loop = (async () => {
+          for await (const event of iterator as AsyncIterable<DomainEvent>) {
+            if (abort.signal.aborted) break
+            try {
+              await controller.handleEvent(event)
+            } catch (error) {
+              log(`failed to handle ${event?.type ?? "event"}: ${describe(error)}`)
+            }
+          }
+        })().catch((error) => {
+          if (!abort.signal.aborted) log(`event subscription stopped: ${describe(error)}`)
+        })
+      } catch (error) {
+        log(`could not subscribe to events: ${describe(error)}; failures that bypass the retry hook are not handled`)
+      }
+    } else {
+      log("event API unavailable; failures that bypass the retry hook are not handled")
+    }
+
+    return async () => {
+      await controller.dispose()
+      abort.abort()
+      if (loop) await loop
+      for (const registration of registrations) {
+        try {
+          await registration.dispose?.()
+        } catch (error) {
+          log(`failed to dispose a hook: ${describe(error)}`)
+        }
+      }
+      registrations.length = 0
+    }
+  },
+})
+
+function describe(error: unknown): string {
+  if (error instanceof Error) return error.message
+  return String(error)
+}

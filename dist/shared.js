@@ -1,0 +1,51 @@
+/**
+ * Constants shared by the server entry (`./index.ts`) and the TUI entry
+ * (`./tui.ts`). The TUI part recognises the server part's forms and signals
+ * it through session metadata, so both must agree on these keys.
+ */
+/** Plugin id used by both entry points. */
+export const PLUGIN_ID = "abort-confirm";
+/** Metadata key that marks the plugin's own forms, triggers and signals. */
+export const MARKER = "abort-confirm";
+/** Value of `form.metadata[MARKER].kind`. */
+export const FORM_KIND = "session-aborted";
+/** Text of the synthetic message that re-runs a failed step. The `context` hook strips it before the model sees it. */
+export const TRIGGER_TEXT = `[${MARKER}] resume`;
+/** Form field keys. */
+export const FIELD_ACTION = "action";
+export const FIELD_STOP_MODE = "stopMode";
+/** Values of the `action` field. */
+export const ACTION_CONTINUE = "continue";
+export const ACTION_CONTINUE_MODEL = "continue-model";
+export const ACTION_STOP = "stop";
+/** Values of the `stopMode` field (subagents only). */
+export const STOP_RETURN = "return";
+export const STOP_NORETURN = "noreturn";
+/**
+ * Server-side state machine of the interaction, mirrored in `form.metadata[MARKER]`
+ * so a client can tell which phase a form belongs to.
+ */
+export const PHASE_ASKING = "asking";
+export const PHASE_AWAITING_MODEL = "awaiting-model";
+export const PHASE_PARKED = "parked";
+/**
+ * Key under `session.metadata[MARKER]` through which the TUI entry reports a
+ * decision the form cannot express: the user dismissed the model picker
+ * (continue on the original model) or picked the model already in use.
+ */
+export const DECISION_CONTINUE = "continue";
+/** The events the server entry subscribes to. */
+export const EVENT_TYPES = [
+    "form.replied",
+    "form.cancelled",
+    "session.execution.started",
+    "session.execution.succeeded",
+    "session.execution.failed",
+    "session.execution.interrupted",
+    "session.step.failed",
+    "session.step.ended",
+    "session.model.selected",
+    "session.metadata.updated",
+    "session.inbox.enqueued",
+    "session.deleted",
+];

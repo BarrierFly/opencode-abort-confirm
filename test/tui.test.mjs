@@ -1,0 +1,250 @@
+import test from "node:test"
+import assert from "node:assert/strict"
+
+import tui from "../src/tui.ts"
+import { MARKER, PHASE_AWAITING_MODEL } from "../src/shared.ts"
+
+const MODEL = { providerID: "test", id: "m", variant: "high" }
+
+function harness(options = {}) {
+  const handlers = new Map()
+  const calls = []
+  let pick
+  let failSwitch = false
+  const sessions = {
+    ses_child: { id: "ses_child", parentID: "ses_main", model: MODEL, metadata: { keep: 1 } },
+  }
+  const models = [
+    { id: "m", providerID: "test", name: "Model M", enabled: true, variants: [{ id: "high" }, { id: "default" }] },
+    { id: "n", providerID: "test", name: "Model N", enabled: true, variants: [] },
+    { id: "off", providerID: "test", name: "Off", enabled: false, variants: [] },
+    { id: "a", providerID: "other", name: "Model A", enabled: true, variants: [{ id: "low" }] },
+  ]
+  const providers = [
+    { id: "test", name: "Test Provider" },
+    { id: "other", name: "Other" },
+  ]
+  const ctx = {
+    options: options.options ?? {},
+    location: { directory: "/dir" },
+    data: {
+      on(type, handler) {
+        handlers.set(type, [...(handlers.get(type) ?? []), handler])
+        return () => handlers.set(type, (handlers.get(type) ?? []).filter((item) => item !== handler))
+      },
+      location: {
+        model: {
+          async sync() {
+            calls.push(["model.sync"])
+          },
+          list() {
+            return models
+          },
+        },
+        provider: {
+          async sync() {},
+          list() {
+            return providers
+          },
+        },
+      },
+      session: {
+        get(id) {
+          return sessions[id]
+        },
+      },
+    },
+    client: {
+      session: {
+        async switchModel(input) {
+          calls.push(["switchModel", input])
+          if (failSwitch) throw new Error("no such model")
+        },
+        async update(input) {
+          calls.push(["update", input])
+        },
+      },
+    },
+    ui: {
+      dialog: {
+        async select(dialogOptions) {
+          calls.push(["select", dialogOptions])
+          return pick
+        },
+      },
+      toast: {
+        show(toast) {
+          calls.push(["toast", toast])
+        },
+      },
+    },
+  }
+  return {
+    ctx,
+    calls,
+    fire(type, data) {
+      for (const handler of handlers.get(type) ?? []) handler({ type, data })
+    },
+    handlerCount(type) {
+      return (handlers.get(type) ?? []).length
+    },
+    pick(value) {
+      pick = value
+    },
+    failSwitch() {
+      failSwitch = true
+    },
+    async setup() {
+      return tui.setup(ctx)
+    },
+    of(type) {
+      return calls.filter((call) => call[0] === type)
+    },
+  }
+}
+
+const ours = (id, sessionID = "ses_child") => ({
+  form: { id, sessionID, title: "t", metadata: { [MARKER]: { kind: "session-aborted", phase: PHASE_AWAITING_MODEL } }, fields: [] },
+})
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 10))
+
+test("the module is a TUI plugin definition without runtime imports", () => {
+  assert.equal(typeof tui, "object")
+  assert.equal(tui.id, "abort-confirm")
+  assert.equal(typeof tui.setup, "function")
+})
+
+test("registers the three form listeners and unsubscribes on cleanup", async () => {
+  const h = harness()
+  const cleanup = await h.setup()
+  assert.equal(h.handlerCount("form.created"), 1)
+  assert.equal(h.handlerCount("form.replied"), 1)
+  assert.equal(h.handlerCount("form.cancelled"), 1)
+  await cleanup()
+  assert.equal(h.handlerCount("form.created"), 0)
+  assert.equal(h.handlerCount("form.replied"), 0)
+  assert.equal(h.handlerCount("form.cancelled"), 0)
+})
+
+test("a disabled plugin registers nothing", async () => {
+  const h = harness({ options: { enabled: false } })
+  const cleanup = await h.setup()
+  assert.equal(h.handlerCount("form.created"), 0)
+  assert.equal(cleanup, undefined)
+})
+
+test("opens OpenCode's select over OpenCode's models and switches the session", async () => {
+  const h = harness()
+  await h.setup()
+  h.fire("form.created", ours("frm_1"))
+  h.pick("other/a#low")
+  h.fire("form.replied", { id: "frm_1", sessionID: "ses_child", answer: { action: "continue-model" } })
+  await settle()
+
+  assert.equal(h.of("select").length, 1)
+  const dialog = h.of("select")[0][1]
+  assert.equal(dialog.title, "Switch model to continue")
+  assert.equal(dialog.placeholder, "Search models")
+  assert.equal(dialog.current, "test/m#high")
+  assert.deepEqual(
+    dialog.options.map((option) => option.value),
+    ["other/a", "other/a#low", "test/m", "test/n"],
+    "the variant in use and disabled models are left out; the default variant stays selectable"
+  )
+  assert.deepEqual(dialog.options[0], { title: "Model A", value: "other/a", description: "other/a", category: "Other" })
+  assert.deepEqual(dialog.options[1], {
+    title: "Model A — low",
+    value: "other/a#low",
+    description: "other/a",
+    category: "Other",
+  })
+  assert.deepEqual(dialog.options[3], { title: "Model N", value: "test/n", description: "test/n", category: "Test Provider" })
+  assert.deepEqual(dialog.search("pro", dialog.options).map((option) => option.value), ["test/m", "test/n"])
+  assert.deepEqual(dialog.search("  ", dialog.options), dialog.options)
+
+  assert.deepEqual(h.of("switchModel"), [["switchModel", { sessionID: "ses_child", model: { providerID: "other", id: "a", variant: "low" } }]])
+  assert.deepEqual(h.of("update"), [["update", { sessionID: "ses_child", metadata: { keep: 1, [MARKER]: { decision: "continue" } } }]])
+  assert.equal(h.of("toast")[0][1].variant, "success")
+  assert.match(h.of("toast")[0][1].message, /other\/a#low/)
+})
+
+test("a dismissed picker continues on the current model", async () => {
+  const h = harness()
+  await h.setup()
+  h.fire("form.created", ours("frm_1"))
+  h.pick(undefined)
+  h.fire("form.replied", { id: "frm_1", sessionID: "ses_child", answer: { action: "continue-model" } })
+  await settle()
+  assert.equal(h.of("switchModel").length, 0)
+  assert.deepEqual(h.of("update")[0][1].metadata, { keep: 1, [MARKER]: { decision: "continue" } })
+  assert.equal(h.of("toast")[0][1].variant, "info")
+})
+
+test("a failed switch reports the error and leaves the session waiting", async () => {
+  const h = harness()
+  await h.setup()
+  h.failSwitch()
+  h.fire("form.created", ours("frm_1"))
+  h.pick("test/n")
+  h.fire("form.replied", { id: "frm_1", sessionID: "ses_child", answer: { action: "continue-model" } })
+  await settle()
+  assert.equal(h.of("update").length, 0)
+  assert.equal(h.of("toast")[0][1].variant, "error")
+  assert.match(h.of("toast")[0][1].message, /no such model/)
+})
+
+test("variants can be left out of the list", async () => {
+  const h = harness({ options: { includeVariants: false } })
+  await h.setup()
+  h.fire("form.created", ours("frm_1"))
+  h.pick("other/a")
+  h.fire("form.replied", { id: "frm_1", sessionID: "ses_child", answer: { action: "continue-model" } })
+  await settle()
+  const dialog = h.of("select")[0][1]
+  assert.deepEqual(dialog.options.map((option) => option.value), ["other/a", "test/m", "test/n"])
+  assert.deepEqual(h.of("switchModel")[0][1].model, { providerID: "other", id: "a" })
+})
+
+test("other actions, other forms and unknown forms do not open the picker", async () => {
+  const h = harness()
+  await h.setup()
+  h.fire("form.created", { form: { id: "frm_q", sessionID: "ses_child", metadata: { kind: "question" }, fields: [] } })
+  h.fire("form.replied", { id: "frm_q", sessionID: "ses_child", answer: { action: "continue-model" } })
+  h.fire("form.created", ours("frm_1"))
+  h.fire("form.replied", { id: "frm_1", sessionID: "ses_child", answer: { action: "continue" } })
+  h.fire("form.replied", { id: "frm_unknown", sessionID: "ses_child", answer: { action: "continue-model" } })
+  await settle()
+  assert.equal(h.of("select").length, 0)
+})
+
+test("a cancelled form is forgotten", async () => {
+  const h = harness()
+  await h.setup()
+  h.fire("form.created", ours("frm_1"))
+  h.fire("form.cancelled", { id: "frm_1", sessionID: "ses_child" })
+  h.fire("form.replied", { id: "frm_1", sessionID: "ses_child", answer: { action: "continue-model" } })
+  await settle()
+  assert.equal(h.of("select").length, 0)
+})
+
+test("a session without metadata gets a clean signal", async () => {
+  const h = harness()
+  await h.setup()
+  h.ctx.data.session.get = () => ({ id: "ses_child", model: MODEL })
+  h.fire("form.created", ours("frm_1"))
+  h.pick(undefined)
+  h.fire("form.replied", { id: "frm_1", sessionID: "ses_child", answer: { action: "continue-model" } })
+  await settle()
+  assert.deepEqual(h.of("update")[0][1].metadata, { [MARKER]: { decision: "continue" } })
+})
+
+test("zh-CN labels reach the picker", async () => {
+  const h = harness({ options: { language: "zh-CN" } })
+  await h.setup()
+  h.fire("form.created", ours("frm_1"))
+  h.pick("test/n")
+  h.fire("form.replied", { id: "frm_1", sessionID: "ses_child", answer: { action: "continue-model" } })
+  await settle()
+  assert.equal(h.of("select")[0][1].title, "切换模型以继续")
+})

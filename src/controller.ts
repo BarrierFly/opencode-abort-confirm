@@ -1,0 +1,578 @@
+/**
+ * The server-side logic, written against a small `Deps` surface so it can be
+ * driven by a fake OpenCode context in tests.
+ *
+ * Two entry points ask the user:
+ *
+ * 1. The session `retry` hook. It runs inside the failing step before the
+ *    execution ends. Holding there keeps the session busy, so a subagent
+ *    reports nothing to its parent until the user decides. The hook asks
+ *    when OpenCode gives up (`decision.retry === false`) or on the last
+ *    attempt its retry policy still schedules.
+ * 2. `session.execution.failed`, for failures that never reach the hook
+ *    (output-limit and empty-response exhaustion, compaction failures,
+ *    certificate errors, a spent retry budget). The execution has ended by
+ *    then; "continue" starts a new execution that reproduces the failed
+ *    request, and a subagent's report is set aside in the parent's context.
+ *
+ * Event handling never awaits a dialog: the event loop must keep serving
+ * other sessions while one dialog is open.
+ */
+
+import { FORM_POLL_MS } from "./constants.ts"
+import type { Config } from "./config.ts"
+import { buildFormFields, buildFormMetadata, parseAnswer } from "./form.ts"
+import { toRef } from "./model.ts"
+import { applyContext } from "./report.ts"
+import { MARKER, PHASE_AWAITING_MODEL, PHASE_PARKED, TRIGGER_TEXT } from "./shared.ts"
+import type { Strings } from "./strings.ts"
+import { createHold, createState, type Hold, type Signal, type State } from "./state.ts"
+import type {
+  ContextEvent,
+  DomainEvent,
+  FormDomain,
+  FormState,
+  RetryEvent,
+  SessionDomain,
+  SessionErrorInfo,
+  SessionInfo,
+} from "./types.ts"
+
+export type Outcome =
+  | { type: "continue" }
+  | { type: "stop"; stopMode: "return" | "noreturn" }
+  /** A prompt arrived for a parked session: give the failed step up so the prompt runs. */
+  | { type: "released-by-prompt" }
+  /** The execution ended under the dialog. */
+  | { type: "abandoned" }
+  /** The dialog went unanswered for `timeoutMs`; treated like a normal stop. */
+  | { type: "timeout" }
+  /** The plugin could not ask; OpenCode's own decision stands. */
+  | { type: "error" }
+
+export interface Deps {
+  readonly config: Config
+  readonly strings: Strings
+  readonly session: SessionDomain & { readonly form: FormDomain }
+  /** Directory of the location this plugin instance serves; events of other locations are ignored. */
+  readonly directory?: string
+  readonly log: (message: string) => void
+  readonly now?: () => number
+  readonly pollMs?: number
+}
+
+export interface Controller {
+  readonly state: State
+  handleRetry(event: RetryEvent): Promise<void>
+  handleContext(event: ContextEvent): void
+  handleEvent(event: DomainEvent): Promise<void>
+  /** Resolves the reply of a dialog created by this controller; exposed for tests. */
+  replyForm(formID: string, state: FormState): void
+  /** Sessions with a dialog open or parked. */
+  pending(): string[]
+  dispose(): Promise<void>
+}
+
+export function createController(deps: Deps): Controller {
+  const { config, strings: t, session } = deps
+  const log = deps.log
+  const pollMs = deps.pollMs ?? FORM_POLL_MS
+  const state = createState()
+  const formWaiters = new Map<string, (state: FormState) => void>()
+  const timers = new Set<ReturnType<typeof setTimeout>>()
+  let disposed = false
+
+  // -----------------------------------------------------------------------
+  // Helpers
+  // -----------------------------------------------------------------------
+
+  async function getSession(sessionID: string): Promise<SessionInfo | undefined> {
+    try {
+      return await session.get({ sessionID })
+    } catch (error) {
+      log(`could not read session ${sessionID}: ${describe(error)}`)
+      return undefined
+    }
+  }
+
+  function sleep(ms: number): Promise<void> {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        timers.delete(timer)
+        resolve()
+      }, ms)
+      timers.add(timer)
+    })
+  }
+
+  /** Resolves after `ms`, or never for `ms <= 0`. Cleared on dispose. */
+  function timeout(ms: number): Promise<void> {
+    return ms > 0 ? sleep(ms) : new Promise(() => {})
+  }
+
+  /** Cancels the hold's dialog once; a settled or already cancelled dialog is left alone. */
+  async function cancelForm(hold: Hold): Promise<void> {
+    const formID = hold.formID
+    if (!formID) return
+    hold.formID = undefined
+    try {
+      await session.form.cancel({ sessionID: hold.sessionID, formID, message: t.cancelledMessage })
+    } catch (error) {
+      log(`could not close the dialog of session ${hold.sessionID}: ${describe(error)}`)
+    }
+  }
+
+  /**
+   * Unblocks a hold whose execution ended: nothing it decides from here on
+   * matters, so its dialog is closed and the waiting code returns. A deleted
+   * session has nothing left to close, so the dialog is forgotten instead.
+   */
+  function release(sessionID: string, options?: { readonly cancel?: boolean }): void {
+    const hold = state.holds.get(sessionID)
+    if (!hold) return
+    if (options?.cancel === false) hold.formID = undefined
+    else void cancelForm(hold)
+    hold.signals.push("abandoned")
+  }
+
+  /**
+   * Sets a child's failure report aside in the parent's context. A pre-mark
+   * covers the step that is failing for good and is cleared when that step is
+   * retried successfully; a decided set-aside lasts until the child's next
+   * execution ends some other way, so a later run of the child does not
+   * uncover a report the user chose not to send.
+   */
+  function setAside(sessionID: string, decided: boolean): void {
+    state.deferred.add(sessionID)
+    if (decided) state.decided.add(sessionID)
+  }
+
+  /** Shows a child's report to the parent again. */
+  function show(sessionID: string): void {
+    state.deferred.delete(sessionID)
+    state.decided.delete(sessionID)
+  }
+
+  /** Admits a synthetic message that starts an execution; the `context` hook strips it from the request. */
+  async function admitTrigger(sessionID: string): Promise<void> {
+    try {
+      await session.synthetic({
+        sessionID,
+        text: TRIGGER_TEXT,
+        description: t.triggerDescription,
+        metadata: { [MARKER]: { trigger: true } },
+      })
+    } catch (error) {
+      log(`could not resume session ${sessionID}: ${describe(error)}`)
+    }
+  }
+
+  function fromSignal(signal: Signal): Outcome {
+    if (signal === "model-selected" || signal === "tui-decision") return { type: "continue" }
+    if (signal === "prompt") return { type: "released-by-prompt" }
+    return { type: "abandoned" }
+  }
+
+  // -----------------------------------------------------------------------
+  // The dialog
+  // -----------------------------------------------------------------------
+
+  function notifyForm(formID: unknown, formState: FormState): void {
+    if (typeof formID !== "string") return
+    const waiter = formWaiters.get(formID)
+    if (!waiter) return
+    formWaiters.delete(formID)
+    waiter(formState)
+  }
+
+  type WaitResult = { kind: "form"; state: FormState } | { kind: "signal" } | { kind: "timeout" }
+
+  /**
+   * Waits for the form's reply, for a signal addressed to the hold (a prompt,
+   * an interruption, a model switch) or for the timeout, whichever is first.
+   * A poll of the form's state backs the events up, so a lost event cannot
+   * stall the session.
+   */
+  async function waitForForm(hold: Hold): Promise<WaitResult> {
+    const formID = hold.formID!
+    let stopped = false
+    const replied = new Promise<WaitResult>((resolve) => {
+      formWaiters.set(formID, (formState) => resolve({ kind: "form", state: formState }))
+      void (async () => {
+        while (!stopped) {
+          await sleep(pollMs)
+          if (stopped) return
+          try {
+            const detail = await session.form.get({ sessionID: hold.sessionID, formID })
+            if (!stopped && detail.state.status !== "pending") {
+              formWaiters.delete(formID)
+              resolve({ kind: "form", state: detail.state })
+              return
+            }
+          } catch (error) {
+            log(`could not read the dialog of session ${hold.sessionID}: ${describe(error)}`)
+          }
+        }
+      })()
+    })
+    const signalled = hold.signals.arrived().then((): WaitResult => ({ kind: "signal" }))
+    const expired = timeout(config.timeoutMs).then((): WaitResult => ({ kind: "timeout" }))
+    try {
+      return await Promise.race([replied, signalled, expired])
+    } finally {
+      stopped = true
+      formWaiters.delete(formID)
+    }
+  }
+
+  /** Shows the dialog and returns what the user decided, or why nothing was decided. */
+  async function decide(hold: Hold): Promise<Outcome> {
+    const form = await session.form.create({
+      sessionID: hold.sessionID,
+      title: t.formTitle,
+      metadata: buildFormMetadata(hold, t),
+      fields: buildFormFields({ isChild: hold.isChild, model: hold.model }, t),
+    })
+    hold.formID = form.id
+    hold.phase = "asking"
+    const result = await waitForForm(hold)
+
+    if (result.kind === "signal") {
+      await cancelForm(hold)
+      return fromSignal(await hold.signals.next())
+    }
+    if (result.kind === "timeout") {
+      await cancelForm(hold)
+      return { type: "timeout" }
+    }
+    if (result.state.status !== "answered" && result.state.status !== "cancelled") {
+      await cancelForm(hold)
+      return { type: "timeout" }
+    }
+    // Settled: a later release must not try to cancel it again.
+    hold.formID = undefined
+    if (result.state.status === "cancelled") {
+      // A dismissed dialog keeps the session held until a prompt arrives or the execution ends.
+      hold.phase = PHASE_PARKED
+      return await parked(hold)
+    }
+
+    const answer = parseAnswer(result.state.answer, hold.isChild)
+    if (answer?.action === "continue") return { type: "continue" }
+    if (answer?.action === "continue-model") {
+      // The user switches the session's model with OpenCode's own picker; the
+      // TUI entry reports back through metadata when the form cannot.
+      hold.phase = PHASE_AWAITING_MODEL
+      return fromSignal(await hold.signals.next())
+    }
+    return { type: "stop", stopMode: answer?.action === "stop" ? answer.stopMode : "return" }
+  }
+
+  async function parked(hold: Hold): Promise<Outcome> {
+    for (;;) {
+      const signal = await hold.signals.next()
+      if (signal === "prompt") return { type: "released-by-prompt" }
+      if (signal === "abandoned") return { type: "abandoned" }
+      // A model switch means nothing while no continuation is pending.
+    }
+  }
+
+  // -----------------------------------------------------------------------
+  // Retry hook
+  // -----------------------------------------------------------------------
+
+  async function handleRetry(event: RetryEvent): Promise<void> {
+    if (disposed || !isRecord(event) || typeof event.sessionID !== "string") return
+    const sessionID = event.sessionID
+    if (state.holds.has(sessionID)) return
+    const error = event.error
+    if (!isRecord(error) || isAbort(error)) return
+
+    const decision = event.decision
+    const givesUp = isRecord(decision) && decision.retry === false
+    const lastAttempt = !givesUp && event.attempt >= config.lastAttempt && !state.popped.has(sessionID)
+    if (!givesUp && !lastAttempt) return
+    state.popped.add(sessionID)
+
+    const info = await getSession(sessionID)
+    const model = toRef(event.model)
+    const hold = createHold(state, {
+      sessionID,
+      kind: "retry",
+      error,
+      ...(model ? { model } : {}),
+      ...(info ? { session: info } : {}),
+      now: deps.now?.(),
+    })
+    let outcome: Outcome
+    try {
+      outcome = await decide(hold)
+    } catch (caught) {
+      log(`could not ask about session ${sessionID}: ${describe(caught)}`)
+      outcome = { type: "error" }
+    }
+    await settleRetry(hold, outcome, event)
+    if (state.holds.get(sessionID) === hold) state.holds.delete(sessionID)
+  }
+
+  async function settleRetry(hold: Hold, outcome: Outcome, event: RetryEvent): Promise<void> {
+    switch (outcome.type) {
+      case "continue":
+        // OpenCode re-runs the same step with the same messages on the session's current model.
+        event.decision = { retry: true, delay: 0 }
+        return
+      case "stop":
+      case "timeout":
+        state.released.add(hold.sessionID)
+        if (outcome.type === "stop" && outcome.stopMode === "noreturn" && hold.isChild) {
+          setAside(hold.sessionID, true)
+        } else {
+          show(hold.sessionID)
+        }
+        event.decision = { retry: false }
+        return
+      case "released-by-prompt":
+        // The failed step is given up; the prompt starts a fresh execution. The
+        // subagent's failure report is set aside so the parent is not told of a
+        // failure the user is already handling.
+        state.released.add(hold.sessionID)
+        if (hold.isChild) setAside(hold.sessionID, true)
+        else show(hold.sessionID)
+        event.decision = { retry: false }
+        return
+      case "abandoned":
+        return
+      case "error":
+        show(hold.sessionID)
+        return
+    }
+  }
+
+  // -----------------------------------------------------------------------
+  // Reactive path: the execution already failed
+  // -----------------------------------------------------------------------
+
+  async function onExecutionFailed(sessionID: string, error: unknown): Promise<void> {
+    if (state.released.has(sessionID)) {
+      // The user stopped this session on purpose; its report is already handled.
+      state.released.delete(sessionID)
+      return
+    }
+    release(sessionID)
+    if (isRecord(error) && isAbort(error)) {
+      show(sessionID)
+      return
+    }
+    const info = await getSession(sessionID)
+    // The report is on its way to the parent now; it stays set aside whatever the user decides, until the child's next execution ends.
+    if (info?.parentID) setAside(sessionID, true)
+    else show(sessionID)
+    if (info?.time?.archived) {
+      show(sessionID)
+      return
+    }
+
+    const model = toRef(info?.model)
+    const hold = createHold(state, {
+      sessionID,
+      kind: "reactive",
+      error: isRecord(error) ? (error as SessionErrorInfo) : { type: "unknown", message: "" },
+      ...(model ? { model } : {}),
+      ...(info ? { session: info } : {}),
+      now: deps.now?.(),
+    })
+    let outcome: Outcome
+    try {
+      outcome = await decide(hold)
+    } catch (caught) {
+      log(`could not ask about session ${sessionID}: ${describe(caught)}`)
+      outcome = { type: "error" }
+    }
+    await settleReactive(hold, outcome)
+    // A later failure of the same session may already have opened its own dialog.
+    if (state.holds.get(sessionID) === hold) state.holds.delete(sessionID)
+  }
+
+  async function settleReactive(hold: Hold, outcome: Outcome): Promise<void> {
+    switch (outcome.type) {
+      case "continue":
+        await admitTrigger(hold.sessionID)
+        return
+      case "stop":
+      case "timeout":
+        if (hold.isChild && !(outcome.type === "stop" && outcome.stopMode === "noreturn")) {
+          // A normal return: the report is already in the parent's history; let the parent run so it reads it.
+          show(hold.sessionID)
+          await admitTrigger(hold.parentID!)
+        }
+        return
+      case "released-by-prompt":
+      case "abandoned":
+        // Dismissed, or the user moved on: the report stays set aside until the parent runs for another reason.
+        return
+      case "error":
+        // Behave as if the plugin were not installed.
+        show(hold.sessionID)
+        if (hold.isChild) await admitTrigger(hold.parentID!)
+        return
+    }
+  }
+
+  // -----------------------------------------------------------------------
+  // Context hook
+  // -----------------------------------------------------------------------
+
+  function handleContext(event: ContextEvent): void {
+    if (disposed || !isRecord(event) || !Array.isArray(event.messages)) return
+    const rewritten = applyContext(event.messages, state.deferred, t.placeholder)
+    if (rewritten) event.messages = rewritten
+  }
+
+  // -----------------------------------------------------------------------
+  // Events
+  // -----------------------------------------------------------------------
+
+  async function handleEvent(raw: DomainEvent): Promise<void> {
+    if (disposed || !isRecord(raw) || typeof raw.type !== "string") return
+    if (!ownLocation(raw)) return
+    const data = isRecord(raw.data) ? raw.data : {}
+    const sessionID = typeof data.sessionID === "string" ? data.sessionID : undefined
+    const hold = sessionID ? state.holds.get(sessionID) : undefined
+
+    switch (raw.type) {
+      case "form.replied":
+        notifyForm(data.id, { status: "answered", answer: isRecord(data.answer) ? data.answer : {} })
+        return
+      case "form.cancelled":
+        notifyForm(data.id, { status: "cancelled" })
+        return
+      case "session.execution.started":
+        if (!sessionID) return
+        // A new execution starts with a fresh last-attempt allowance. A report
+        // set aside stays set aside: it is already in the parent's inbox, and
+        // the new execution may be the prompt that released a parked subagent.
+        state.popped.delete(sessionID)
+        release(sessionID)
+        return
+      case "session.execution.succeeded":
+        if (!sessionID) return
+        show(sessionID)
+        state.released.delete(sessionID)
+        release(sessionID)
+        return
+      case "session.execution.interrupted":
+        // Stopped by hand (or by a shutdown): OpenCode reports "cancelled" as usual.
+        if (sessionID) {
+          show(sessionID)
+          state.released.delete(sessionID)
+          release(sessionID)
+        }
+        return
+      case "session.execution.failed":
+        if (sessionID) void onExecutionFailed(sessionID, data.error)
+        return
+      case "session.step.failed":
+        // The earliest word that a step is failing for good. Marking here, before
+        // the execution settles and the report is delivered, is what lets the
+        // parent's next step find the mark. A failure the user chose is already
+        // accounted for, and so is a failure under an open dialog; a stop by
+        // hand is published the same way and is not a failure to set aside.
+        if (sessionID && !hold && !state.released.has(sessionID) && !isAbort(data.error)) setAside(sessionID, false)
+        return
+      case "session.step.ended":
+        // The attempt that failed was retried and succeeded; nothing will be
+        // reported, unless the user already decided on an earlier report.
+        if (sessionID && data.finish !== "error" && !state.decided.has(sessionID)) state.deferred.delete(sessionID)
+        return
+      case "session.model.selected":
+        if (hold && hold.phase === PHASE_AWAITING_MODEL) hold.signals.push("model-selected")
+        return
+      case "session.metadata.updated":
+        onMetadata(sessionID, data.metadata)
+        return
+      case "session.inbox.enqueued":
+        if (hold && isRecord(data.item) && data.item.type === "user") hold.signals.push("prompt")
+        return
+      case "session.deleted":
+        if (!sessionID) return
+        release(sessionID, { cancel: false })
+        show(sessionID)
+        state.released.delete(sessionID)
+        state.popped.delete(sessionID)
+        return
+      default:
+    }
+  }
+
+  /**
+   * The TUI entry reports a decision through `session.metadata[MARKER].decision`
+   * when the form cannot express it. The key is removed again so it does not
+   * linger in the session's metadata.
+   */
+  function onMetadata(sessionID: string | undefined, metadata: unknown): void {
+    if (!sessionID || !isRecord(metadata)) return
+    const marker = metadata[MARKER]
+    if (!isRecord(marker)) return
+    const hold = state.holds.get(sessionID)
+    if (hold && hold.phase === PHASE_AWAITING_MODEL && typeof marker.decision === "string") {
+      hold.signals.push("tui-decision")
+    }
+    void (async () => {
+      const info = await getSession(sessionID)
+      if (!info || !isRecord(info.metadata) || !(MARKER in info.metadata)) return
+      const next = { ...info.metadata }
+      delete next[MARKER]
+      try {
+        await session.update({ sessionID, metadata: next })
+      } catch (error) {
+        log(`could not clean the metadata of session ${sessionID}: ${describe(error)}`)
+      }
+    })()
+  }
+
+  function ownLocation(event: DomainEvent): boolean {
+    const directory = event.location?.directory
+    if (typeof directory !== "string" || !deps.directory) return true
+    return directory === deps.directory
+  }
+
+  // -----------------------------------------------------------------------
+
+  return {
+    state,
+    handleRetry,
+    handleContext,
+    handleEvent,
+    replyForm: notifyForm,
+    pending: () => [...state.holds.keys()],
+    async dispose() {
+      disposed = true
+      for (const timer of timers) clearTimeout(timer)
+      timers.clear()
+      for (const hold of state.holds.values()) {
+        hold.signals.push("abandoned")
+        await cancelForm(hold)
+      }
+      state.holds.clear()
+      state.deferred.clear()
+      state.decided.clear()
+      state.released.clear()
+      state.popped.clear()
+      formWaiters.clear()
+    },
+  }
+}
+
+/** `aborted` is a cancellation, not a failure to ask about. */
+function isAbort(error: unknown): boolean {
+  return isRecord(error) && error.type === "aborted"
+}
+
+function isRecord(value: unknown): value is Record<string, any> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+function describe(error: unknown): string {
+  if (error instanceof Error) return error.message
+  return String(error)
+}
