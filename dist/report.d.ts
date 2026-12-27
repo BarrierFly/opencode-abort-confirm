@@ -14,8 +14,16 @@ import type { RequestMessage } from "./types.js";
 export declare function isTrigger(message: RequestMessage): boolean;
 /** The child session a `<background-result kind="subagent">` report came from, if the message is one. */
 export declare function reportChildID(message: RequestMessage): string | undefined;
+export interface ContextRewriteOptions {
+    /**
+     * Drop the trailing assistant message left by a failed step whose partial
+     * output is stored (output-limit and empty-response exhaustion). Only applies
+     * when this context carries a resume trigger.
+     */
+    readonly stripFailedResponse?: boolean;
+}
 /**
- * Applies both rewrites. Returns the new array when something changed and
+ * Applies the rewrites. Returns the new array when something changed and
  * `undefined` when the input can be used as is.
  */
-export declare function applyContext(messages: RequestMessage[], deferred: ReadonlySet<string>, placeholder: string): RequestMessage[] | undefined;
+export declare function applyContext(messages: RequestMessage[], deferred: ReadonlySet<string>, placeholder: string, options?: ContextRewriteOptions): RequestMessage[] | undefined;

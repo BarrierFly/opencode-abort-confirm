@@ -455,6 +455,80 @@ test("a failure that bypassed the hook asks afterwards and re-runs the step on c
   assert.deepEqual(h.controller.pending(), [])
 })
 
+test("continuing after an output-limit failure drops the failed step's partial response", async (t) => {
+  const h = harness(t)
+  await h.event("session.execution.failed", {
+    sessionID: "ses_main",
+    error: { type: "output-limit", message: "Response still truncated" },
+  })
+  const form = await h.until(() => h.pendingForm("ses_main"), "dialog")
+  await h.reply(form.id, { action: "continue" })
+  await h.until(() => h.of("synthetic").length === 1, "resume")
+  const trigger = h.of("synthetic")[0][2]
+  const failedResponse = { id: "msg_a", role: "assistant", content: "PART " }
+  const context = {
+    sessionID: "ses_main",
+    messages: [
+      { id: "msg_u", role: "user", content: "prompt" },
+      { id: "msg_l", role: "user", content: "output limit" },
+      { ...failedResponse },
+      { id: "msg_t", role: "user", content: trigger.text, metadata: trigger.metadata },
+    ],
+  }
+  h.controller.handleContext(context)
+  assert.deepEqual(
+    context.messages.map((message) => message.id),
+    ["msg_u", "msg_l"],
+    "the model must see the request that failed",
+  )
+  assert.equal(h.controller.state.stripFailedResponse.has("ses_main"), false)
+
+  // A later step of the resumed execution is left alone.
+  const later = {
+    sessionID: "ses_main",
+    messages: [{ id: "msg_u", role: "user", content: "prompt" }, { id: "msg_a2", role: "assistant", content: "done" }],
+  }
+  h.controller.handleContext(later)
+  assert.equal(later.messages.length, 2)
+})
+
+test("continuing after an empty-response failure drops the failed step's empty response", async (t) => {
+  const h = harness(t)
+  await h.event("session.execution.failed", {
+    sessionID: "ses_main",
+    error: { type: "empty-response", message: "Response remained empty" },
+  })
+  const form = await h.until(() => h.pendingForm("ses_main"), "dialog")
+  await h.reply(form.id, { action: "continue" })
+  await h.until(() => h.of("synthetic").length === 1, "resume")
+  const trigger = h.of("synthetic")[0][2]
+  const context = {
+    sessionID: "ses_main",
+    messages: [
+      { id: "msg_u", role: "user", content: "prompt" },
+      { id: "msg_a", role: "assistant", content: "" },
+      { id: "msg_t", role: "user", content: trigger.text, metadata: trigger.metadata },
+    ],
+  }
+  h.controller.handleContext(context)
+  assert.deepEqual(context.messages.map((message) => message.id), ["msg_u"])
+})
+
+test("a failed resume request leaves no strip mark behind", async (t) => {
+  const h = harness(t)
+  h.session.synthetic = async () => {
+    throw new Error("resume failed")
+  }
+  await h.event("session.execution.failed", {
+    sessionID: "ses_main",
+    error: { type: "output-limit", message: "truncated" },
+  })
+  const form = await h.until(() => h.pendingForm("ses_main"), "dialog")
+  await h.reply(form.id, { action: "continue" })
+  await h.until(() => h.logs.some((line) => line.includes("resume failed")), "resume failure")
+  assert.equal(h.controller.state.stripFailedResponse.has("ses_main"), false)
+})
+
 test("a subagent failure that bypassed the hook sets its report aside until the user stops it", async (t) => {
   const h = harness(t)
   // The earliest signal of a failing step marks the child before the report is delivered.
@@ -654,6 +728,51 @@ test("events of another location are ignored", async (t) => {
   await h.event("session.execution.failed", { sessionID: "ses_main", error: ERROR }, { location: { directory: "/elsewhere" } })
   await new Promise((resolve) => setTimeout(resolve, 20))
   assert.equal(h.of("form.create").length, 0)
+})
+
+test("the same directory written differently is still this location", async (t) => {
+  const h = harness(t)
+  h.controller.handleEvent({
+    type: "session.execution.failed",
+    data: { sessionID: "ses_main", error: ERROR },
+    location: { directory: "/dir/" },
+  })
+  const form = await h.until(() => h.pendingForm("ses_main"), "dialog")
+  assert.equal(h.of("form.create").length, 1)
+  await h.reply(form.id, { action: "stop" })
+  await h.until(() => h.controller.pending().length === 0, "settled")
+})
+
+test("Windows directory differences are ignored on Windows", async (t) => {
+  if (process.platform !== "win32") return t.skip("Windows-only path comparison")
+  const h = harness(t)
+  h.controller.handleEvent({
+    type: "session.execution.failed",
+    data: { sessionID: "ses_main", error: ERROR },
+    location: { directory: "\\DIR\\" },
+  })
+  const form = await h.until(() => h.pendingForm("ses_main"), "dialog")
+  assert.equal(h.of("form.create").length, 1)
+  await h.reply(form.id, { action: "stop" })
+  await h.until(() => h.controller.pending().length === 0, "settled")
+})
+
+test("a stale released mark does not swallow the next execution's failure", async (t) => {
+  const h = harness(t)
+  const event = retryEvent("ses_main")
+  const pending = h.controller.handleRetry(event)
+  const form = await h.until(() => h.pendingForm("ses_main"), "dialog")
+  await h.reply(form.id, { action: "stop" })
+  await pending
+  assert.equal(h.controller.state.released.has("ses_main"), true)
+
+  // The execution that was stopped is replaced without its failed event arriving.
+  await h.event("session.execution.started", { sessionID: "ses_main" })
+  assert.equal(h.controller.state.released.has("ses_main"), false)
+
+  await h.event("session.execution.failed", { sessionID: "ses_main", error: ERROR })
+  await h.until(() => h.of("form.create").length === 2, "second dialog")
+  await h.reply(h.pendingForm("ses_main").id, { action: "stop" })
 })
 
 test("a deleted session is forgotten", async (t) => {

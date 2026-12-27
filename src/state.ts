@@ -53,12 +53,25 @@ export interface State {
   readonly decided: Set<string>
   /** Sessions the user stopped; the execution failure that follows must not ask again. */
   readonly released: Set<string>
+  /**
+   * Sessions continued after an output-limit or empty-response failure: the
+   * trigger-bearing context hook of the resumed execution must drop the failed
+   * step's trailing assistant message so the model sees the request that failed.
+   */
+  readonly stripFailedResponse: Set<string>
   /** Sessions whose last-attempt hold already fired during the current execution. */
   readonly popped: Set<string>
 }
 
 export function createState(): State {
-  return { holds: new Map(), deferred: new Set(), decided: new Set(), released: new Set(), popped: new Set() }
+  return {
+    holds: new Map(),
+    deferred: new Set(),
+    decided: new Set(),
+    released: new Set(),
+    stripFailedResponse: new Set(),
+    popped: new Set(),
+  }
 }
 
 export function createHold(

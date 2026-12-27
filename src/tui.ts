@@ -36,7 +36,9 @@ export default {
     const offs: Off[] = [
       ctx.data.on("form.created", (event) => {
         const form = event.data.form
-        if (isRecord(form?.metadata?.[MARKER])) forms.set(form.id, form.sessionID)
+        if (!isRecord(form?.metadata?.[MARKER]) || typeof form.sessionID !== "string") return
+        forms.set(form.id, form.sessionID)
+        if (form.sessionID !== "global") refreshForm(ctx, form.sessionID)
       }),
       ctx.data.on("form.replied", (event) => {
         const { id, answer } = event.data
@@ -51,6 +53,23 @@ export default {
       for (const off of offs) off()
     }
   },
+}
+
+/**
+ * A form created by the server entry is published without a location, and the
+ * TUI store ignores location-less `form.created` events. Syncing the session's
+ * forms from the API puts the dialog into the store, so it shows up while the
+ * session is already open instead of waiting for the session to be reopened.
+ */
+function refreshForm(ctx: Context, sessionID: string): void {
+  const form = ctx.data?.session?.form
+  if (!form || typeof form.invalidate !== "function" || typeof form.sync !== "function") return
+  try {
+    form.invalidate(sessionID)
+    void Promise.resolve(form.sync(sessionID)).catch(() => {})
+  } catch {
+    // The dialog still appears when the session is opened or reloaded.
+  }
 }
 
 /** Opens OpenCode's select dialog over the available models and switches the held session to the one picked. */

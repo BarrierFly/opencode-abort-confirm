@@ -22,13 +22,22 @@ export function reportChildID(message) {
     return typeof metadata.childID === "string" && metadata.childID.length > 0 ? metadata.childID : undefined;
 }
 /**
- * Applies both rewrites. Returns the new array when something changed and
+ * Applies the rewrites. Returns the new array when something changed and
  * `undefined` when the input can be used as is.
  */
-export function applyContext(messages, deferred, placeholder) {
+export function applyContext(messages, deferred, placeholder, options) {
     if (!Array.isArray(messages))
         return undefined;
-    const result = messages.some(isTrigger) ? messages.filter((message) => !isTrigger(message)) : messages;
+    const hadTrigger = messages.some(isTrigger);
+    let result = hadTrigger ? messages.filter((message) => !isTrigger(message)) : messages;
+    if (hadTrigger && options?.stripFailedResponse) {
+        // OpenCode stores the truncated/empty assistant message of the failed step
+        // and would send it back to the model. The failed request did not contain
+        // it, so continuing drops it and re-sends the request that failed.
+        const last = result[result.length - 1];
+        if (last?.role === "assistant")
+            result = result.slice(0, -1);
+    }
     if (deferred.size > 0 && result.length > 0) {
         // Every report of a deferred child at the tail of the context is set aside,
         // so two subagents stopped without a return are both kept from the parent.

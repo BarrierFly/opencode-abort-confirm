@@ -20,7 +20,7 @@ The plugin uses the session `retry` hook, which runs inside the failing step bef
 
 1. **Asks before the step gives up.** The `retry` hook is called on every failed model attempt. The plugin asks when OpenCode has decided not to retry (`decision.retry === false`), or on the last attempt its retry policy still schedules. Transient failures that OpenCode retries on its own never show a dialog.
 2. **Continues as-is.** "Continue" returns `{ retry: true, delay: 0 }`: OpenCode re-runs the same step with the same messages. "Continue with another model" waits until the session's model is switched (OpenCode publishes `session.model.selected`), then does the same.
-3. **Asks afterwards for failures that bypass the hook.** Output-limit and empty-response exhaustion, compaction failures, certificate errors and a spent retry budget end the execution without consulting the hook. The plugin listens for `session.execution.failed` and asks then. "Continue" admits a synthetic message that starts a new execution; the `context` hook strips that message, so the model sees exactly the request that failed.
+3. **Asks afterwards for failures that bypass the hook.** Output-limit and empty-response exhaustion, compaction failures, certificate errors and a spent retry budget end the execution without consulting the hook. The plugin listens for `session.execution.failed` and asks then. "Continue" admits a synthetic message that starts a new execution; the `context` hook strips that message and, for output-limit and empty-response exhaustion, the failed step's trailing partial or empty assistant message, so the model sees exactly the request that failed.
 4. **Keeps a failing subagent's report from the parent while the plugin holds it, and after a continue.** A failure that bypasses the hook ends the execution before the plugin can ask, and OpenCode delivers the failure report to the parent at once; a plugin cannot stop that. For the step the report triggers, the plugin replaces it in the parent's context with a short note that tells the parent to carry on with its own work or, if none is pending, to end its turn. This holds while the dialog is open and, if you continue, until the child's next execution ends some other way. *Stop* takes the normal path: the plugin shows the report again and wakes the parent to read it.
 5. **Keeps a dismissed dialog parked.** Closing the dialog (Esc, or a client cancel) keeps the session held without asking again. A new message to the session gives the failed step up so the message runs; stopping the session ends it as usual. For a subagent, the report of the step given up is set aside, as after a continue.
 
@@ -85,7 +85,7 @@ Malformed options are reported on stderr and replaced with the default.
 
 ### The TUI entry
 
-The package has a second entry (`./tui`) that the OpenCode TUI loads. When you choose "Continue with another model", it opens OpenCode's own searchable select dialog over the models the TUI knows and switches the held session's model; the server part resumes the step. Without the TUI entry — another client, or the TUI part not loaded — switch the session's model yourself, for example with `/model`; the plugin continues as soon as the model changes. For a subagent, switch the child session's model.
+The package has a second entry (`./tui`) that the OpenCode TUI loads. When the server entry creates its form, the TUI entry syncs the session's forms from the API into the TUI store: OpenCode publishes plugin-created `form.created` events without a location, and the TUI ignores those, so without the sync the dialog would only appear after the session is reopened. When you choose "Continue with another model", the TUI entry opens OpenCode's own searchable select dialog over the models the TUI knows and switches the held session's model; the server part resumes the step. Without the TUI entry — another client, or the TUI part not loaded — switch the session's model yourself, for example with `/model`; the plugin continues as soon as the model changes. For a subagent, switch the child session's model.
 
 ## Behaviour notes and limits
 
@@ -97,6 +97,7 @@ The package has a second entry (`./tui`) that the OpenCode TUI loads. When you c
 - **Together with a model-fallback plugin.** Both decide in the same hook. This plugin asks only once the fallback plugin has run out of models and left the decision at "do not retry".
 - **Unattended runs cannot answer.** `opencode run` has no dialog. Set `timeoutMs` or `enabled: false` there.
 - **Reloading the plugin** releases every held session to OpenCode's own decision and forgets every set-aside report.
+- **The event stream reconnects.** If OpenCode's event subscription ends or fails, the plugin logs it and subscribes again with backoff. Events published while it was disconnected are missed.
 - **Older OpenCode versions.** Without session forms (before 2.6) the plugin logs one line and stays inactive.
 
 ## Development
@@ -110,7 +111,7 @@ npm test
 npm run build
 ```
 
-The unit tests cover the options, the dialog, the context rewrites, the signal queue, the server-side controller (hold, parked, timeout, model switch, reactive path, set-aside reports) and the TUI entry.
+The unit tests cover the options, the dialog, the context rewrites (including dropping the failed step's partial response), the signal queue, the server-side controller (hold, parked, timeout, model switch, reactive path, set-aside reports, event subscription reconnect) and the TUI entry (including syncing plugin forms into the TUI store).
 
 The end-to-end check starts an isolated OpenCode server with a local mock provider and verifies a held main agent continued as-is, a held subagent was stopped and its parent then read the failure report, and a failure that bypassed the hook:
 

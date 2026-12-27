@@ -71,26 +71,35 @@ export default Plugin.define({
     const abort = new AbortController()
     let loop: Promise<void> | undefined
     if (typeof ctx?.event?.subscribe === "function") {
-      try {
-        const iterator = ctx.event.subscribe({
-          types: [...EVENT_TYPES] as any,
-          signal: abort.signal,
-        })
-        loop = (async () => {
-          for await (const event of iterator as AsyncIterable<DomainEvent>) {
-            if (abort.signal.aborted) break
-            try {
-              await controller.handleEvent(event)
-            } catch (error) {
-              log(`failed to handle ${event?.type ?? "event"}: ${describe(error)}`)
+      const subscribe = ctx.event.subscribe.bind(ctx.event)
+      loop = (async () => {
+        let attempt = 0
+        while (!abort.signal.aborted) {
+          try {
+            const iterator = subscribe({
+              types: [...EVENT_TYPES] as any,
+              signal: abort.signal,
+            })
+            for await (const event of iterator as AsyncIterable<DomainEvent>) {
+              if (abort.signal.aborted) break
+              attempt = 0
+              try {
+                await controller.handleEvent(event)
+              } catch (error) {
+                log(`failed to handle ${event?.type ?? "event"}: ${describe(error)}`)
+              }
             }
+            if (abort.signal.aborted) break
+            log("event subscription ended; resubscribing")
+          } catch (error) {
+            if (abort.signal.aborted) break
+            const reason = describe(error)
+            log(attempt === 0 ? `could not subscribe to events: ${reason}; retrying` : `event subscription stopped: ${reason}; resubscribing`)
           }
-        })().catch((error) => {
-          if (!abort.signal.aborted) log(`event subscription stopped: ${describe(error)}`)
-        })
-      } catch (error) {
-        log(`could not subscribe to events: ${describe(error)}; failures that bypass the retry hook are not handled`)
-      }
+          attempt += 1
+          await wait(Math.min(5_000, 100 * 2 ** Math.min(attempt - 1, 6)), abort.signal)
+        }
+      })()
     } else {
       log("event API unavailable; failures that bypass the retry hook are not handled")
     }
@@ -114,4 +123,19 @@ export default Plugin.define({
 function describe(error: unknown): string {
   if (error instanceof Error) return error.message
   return String(error)
+}
+
+/** Sleeps for `ms`, resolving early when the signal aborts. */
+function wait(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve()
+    let timer: ReturnType<typeof setTimeout>
+    const done = () => {
+      clearTimeout(timer)
+      signal.removeEventListener("abort", done)
+      resolve()
+    }
+    timer = setTimeout(done, ms)
+    signal.addEventListener("abort", done, { once: true })
+  })
 }

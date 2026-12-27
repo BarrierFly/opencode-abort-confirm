@@ -97,3 +97,39 @@ test("a trigger in front of a deferred report is stripped before the tail is exa
 test("handles an empty context", () => {
   assert.deepEqual(applyContext([], new Set(["ses_child"]), placeholder), undefined)
 })
+
+test("drops the failed step's trailing assistant message when resuming an output-limit failure", () => {
+  const messages = [
+    user("msg_u", "prompt"),
+    { id: "msg_a1", role: "assistant", content: "PART " },
+    user("msg_l1", "output limit"),
+    { id: "msg_a2", role: "assistant", content: "PART " },
+    trigger("msg_t"),
+  ]
+  const result = applyContext(messages, new Set(), placeholder, { stripFailedResponse: true })
+  assert.deepEqual(
+    result.map((message) => message.id),
+    ["msg_u", "msg_a1", "msg_l1"],
+  )
+})
+
+test("keeps the trailing assistant message when the failure did not store a partial response", () => {
+  const messages = [
+    user("msg_u", "prompt"),
+    { id: "msg_a", role: "assistant", content: "done" },
+    trigger("msg_t"),
+  ]
+  const result = applyContext(messages, new Set(), placeholder)
+  assert.deepEqual(
+    result.map((message) => message.id),
+    ["msg_u", "msg_a"],
+  )
+})
+
+test("does not drop an assistant message without a resume trigger", () => {
+  const messages = [
+    user("msg_u", "prompt"),
+    { id: "msg_a", role: "assistant", content: "PART " },
+  ]
+  assert.equal(applyContext(messages, new Set(), placeholder, { stripFailedResponse: true }), undefined)
+})

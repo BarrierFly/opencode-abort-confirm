@@ -52,6 +52,14 @@ function harness(options = {}) {
         get(id) {
           return sessions[id]
         },
+        form: {
+          invalidate(id) {
+            calls.push(["form.invalidate", id])
+          },
+          async sync(id) {
+            calls.push(["form.sync", id])
+          },
+        },
       },
     },
     client: {
@@ -237,6 +245,42 @@ test("a session without metadata gets a clean signal", async () => {
   h.fire("form.replied", { id: "frm_1", sessionID: "ses_child", answer: { action: "continue-model" } })
   await settle()
   assert.deepEqual(h.of("update")[0][1].metadata, { [MARKER]: { decision: "continue" } })
+})
+
+test("a plugin form is synced into the TUI store when it is created", async () => {
+  const h = harness()
+  await h.setup()
+  h.fire("form.created", ours("frm_1", "ses_main"))
+  h.fire("form.created", ours("frm_global", "global"))
+  h.fire("form.created", { form: { id: "frm_q", sessionID: "ses_main", metadata: { kind: "question" }, fields: [] } })
+  await settle()
+  assert.deepEqual(h.of("form.invalidate"), [["form.invalidate", "ses_main"]])
+  assert.deepEqual(h.of("form.sync"), [["form.sync", "ses_main"]])
+})
+
+test("a form synced into the TUI store is recognised when it is replied to", async () => {
+  const h = harness()
+  h.ctx.data.session.form.sync = async (id) => {
+    h.calls.push(["form.sync", id])
+  }
+  await h.setup()
+  h.fire("form.created", ours("frm_1", "ses_main"))
+  h.pick("test/n")
+  h.fire("form.replied", { id: "frm_1", sessionID: "ses_main", answer: { action: "continue-model" } })
+  await settle()
+  assert.equal(h.of("select").length, 1)
+  assert.deepEqual(h.of("switchModel"), [["switchModel", { sessionID: "ses_main", model: { providerID: "test", id: "n" } }]])
+})
+
+test("a form sync failure is ignored", async () => {
+  const h = harness()
+  h.ctx.data.session.form.sync = async () => {
+    throw new Error("offline")
+  }
+  await h.setup()
+  h.fire("form.created", ours("frm_1", "ses_main"))
+  await settle()
+  assert.equal(h.handlerCount("form.created"), 1)
 })
 
 test("zh-CN labels reach the picker", async () => {

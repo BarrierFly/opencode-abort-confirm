@@ -21,7 +21,7 @@
 import { FORM_POLL_MS } from "./constants.js";
 import { buildFormFields, buildFormMetadata, parseAnswer } from "./form.js";
 import { toRef } from "./model.js";
-import { applyContext } from "./report.js";
+import { applyContext, isTrigger } from "./report.js";
 import { MARKER, PHASE_AWAITING_MODEL, PHASE_PARKED, TRIGGER_TEXT } from "./shared.js";
 import { createHold, createState } from "./state.js";
 export function createController(deps) {
@@ -102,7 +102,10 @@ export function createController(deps) {
         state.deferred.delete(sessionID);
         state.decided.delete(sessionID);
     }
-    /** Admits a synthetic message that starts an execution; the `context` hook strips it from the request. */
+    /**
+     * Admits a synthetic message that starts an execution; the `context` hook
+     * strips it from the request. Returns whether the message was admitted.
+     */
     async function admitTrigger(sessionID) {
         try {
             await session.synthetic({
@@ -111,9 +114,11 @@ export function createController(deps) {
                 description: t.triggerDescription,
                 metadata: { [MARKER]: { trigger: true } },
             });
+            return true;
         }
         catch (error) {
             log(`could not resume session ${sessionID}: ${describe(error)}`);
+            return false;
         }
     }
     function fromSignal(signal) {
@@ -301,6 +306,7 @@ export function createController(deps) {
     // Reactive path: the execution already failed
     // -----------------------------------------------------------------------
     async function onExecutionFailed(sessionID, error) {
+        state.stripFailedResponse.delete(sessionID);
         if (state.released.has(sessionID)) {
             // The user stopped this session on purpose; its report is already handled.
             state.released.delete(sessionID);
@@ -345,11 +351,17 @@ export function createController(deps) {
     }
     async function settleReactive(hold, outcome) {
         switch (outcome.type) {
-            case "continue":
+            case "continue": {
                 // The report stays set aside until this execution ends some other way, so
                 // the parent does not act on a failure being retried.
-                await admitTrigger(hold.sessionID);
+                const strip = storesFailedResponse(hold.error);
+                if (strip)
+                    state.stripFailedResponse.add(hold.sessionID);
+                const admitted = await admitTrigger(hold.sessionID);
+                if (!admitted && strip)
+                    state.stripFailedResponse.delete(hold.sessionID);
                 return;
+            }
             case "stop":
             case "timeout":
                 // The normal path. The report is already in the parent's history: show it
@@ -376,7 +388,13 @@ export function createController(deps) {
     function handleContext(event) {
         if (disposed || !isRecord(event) || !Array.isArray(event.messages))
             return;
-        const rewritten = applyContext(event.messages, state.deferred, t.placeholder);
+        const sessionID = typeof event.sessionID === "string" ? event.sessionID : undefined;
+        let strip = false;
+        if (sessionID && state.stripFailedResponse.has(sessionID) && event.messages.some(isTrigger)) {
+            strip = true;
+            state.stripFailedResponse.delete(sessionID);
+        }
+        const rewritten = applyContext(event.messages, state.deferred, t.placeholder, { stripFailedResponse: strip });
         if (rewritten)
             event.messages = rewritten;
     }
@@ -405,6 +423,7 @@ export function createController(deps) {
                 // set aside stays set aside: it is already in the parent's inbox, and
                 // the new execution may be the prompt that released a parked subagent.
                 state.popped.delete(sessionID);
+                state.released.delete(sessionID);
                 release(sessionID);
                 return;
             case "session.execution.succeeded":
@@ -412,6 +431,7 @@ export function createController(deps) {
                     return;
                 show(sessionID);
                 state.released.delete(sessionID);
+                state.stripFailedResponse.delete(sessionID);
                 release(sessionID);
                 return;
             case "session.execution.interrupted":
@@ -419,6 +439,7 @@ export function createController(deps) {
                 if (sessionID) {
                     show(sessionID);
                     state.released.delete(sessionID);
+                    state.stripFailedResponse.delete(sessionID);
                     release(sessionID);
                 }
                 return;
@@ -458,6 +479,7 @@ export function createController(deps) {
                 release(sessionID, { cancel: false });
                 show(sessionID);
                 state.released.delete(sessionID);
+                state.stripFailedResponse.delete(sessionID);
                 state.popped.delete(sessionID);
                 return;
             default:
@@ -496,7 +518,7 @@ export function createController(deps) {
         const directory = event.location?.directory;
         if (typeof directory !== "string" || !deps.directory)
             return true;
-        return directory === deps.directory;
+        return normalizeDirectory(directory) === normalizeDirectory(deps.directory);
     }
     // -----------------------------------------------------------------------
     return {
@@ -519,6 +541,7 @@ export function createController(deps) {
             state.deferred.clear();
             state.decided.clear();
             state.released.clear();
+            state.stripFailedResponse.clear();
             state.popped.clear();
             formWaiters.clear();
         },
@@ -527,6 +550,27 @@ export function createController(deps) {
 /** `aborted` is a cancellation, not a failure to ask about. */
 function isAbort(error) {
     return isRecord(error) && error.type === "aborted";
+}
+/**
+ * Failures whose step leaves its partial or empty assistant message in the
+ * session history. A continued step must not send that message back to the model.
+ */
+function storesFailedResponse(error) {
+    return isRecord(error) && (error.type === "output-limit" || error.type === "empty-response");
+}
+/**
+ * Compares directories the way the platform does: Windows paths are
+ * case-insensitive, accept either separator and may carry the extended-length
+ * prefix; trailing separators do not matter anywhere.
+ */
+function normalizeDirectory(directory) {
+    let value = directory.replace(/\\/g, "/");
+    if (value.startsWith("//?/"))
+        value = value.slice(4);
+    value = value.replace(/\/+/g, "/");
+    while (value.length > 1 && value.endsWith("/"))
+        value = value.slice(0, -1);
+    return process.platform === "win32" ? value.toLowerCase() : value;
 }
 function isRecord(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value);

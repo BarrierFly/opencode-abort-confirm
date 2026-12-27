@@ -4,7 +4,14 @@
  */
 import { PHASE_ASKING } from "./shared.js";
 export function createState() {
-    return { holds: new Map(), deferred: new Set(), decided: new Set(), released: new Set(), popped: new Set() };
+    return {
+        holds: new Map(),
+        deferred: new Set(),
+        decided: new Set(),
+        released: new Set(),
+        stripFailedResponse: new Set(),
+        popped: new Set(),
+    };
 }
 export function createHold(state, input) {
     const parentID = input.session?.parentID;

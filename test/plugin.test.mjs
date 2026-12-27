@@ -26,19 +26,26 @@ const EXPECTED_EVENTS = [
 function stream() {
   const queue = []
   let wake
+  let ended = false
   return {
     push(event) {
       queue.push(event)
       wake?.()
     },
+    end() {
+      ended = true
+      wake?.()
+    },
     iterate(signal) {
       // Like the real adapter, the iterator ends when the signal aborts.
+      ended = false
       signal.addEventListener("abort", () => wake?.())
       return {
         async *[Symbol.asyncIterator]() {
           while (!signal.aborted) {
             const next = queue.shift()
             if (next) yield next
+            else if (ended) return
             else await new Promise((resolve) => {
               wake = resolve
             })
@@ -170,6 +177,21 @@ test("setup registers the hooks and the event subscription, and cleans them up",
   await h.cleanup()
   assert.equal(h.disposed(), 3)
   assert.equal(h.signal.aborted, true)
+})
+
+test("an event subscription that ends is re-established", async (t) => {
+  const h = await setupHarness({})
+  t.after(() => h.restore())
+  const subscriptions = () => h.calls.filter((call) => call[0] === "subscribe").length
+  assert.equal(subscriptions(), 1)
+
+  h.events.end()
+  await h.until(() => subscriptions() === 2, "resubscribe")
+  assert.ok(h.logs.some((line) => line.includes("resubscribing")))
+
+  h.push("session.execution.failed", { sessionID: "ses_main", error: ERROR })
+  await h.until(() => h.calls.some((call) => call[0] === "form.create"), "dialog")
+  await h.cleanup()
 })
 
 test("a disabled plugin registers nothing", async (t) => {
