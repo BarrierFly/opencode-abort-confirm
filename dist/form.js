@@ -1,17 +1,16 @@
 /**
  * The dialog: form fields, metadata and answer parsing.
  *
- * The dialog is an OpenCode session form. Its first field chooses the action;
- * a subagent gets a second field, shown only for "stop", choosing between a
- * normal return and no return. The form is also the transport the TUI entry
- * hooks into: it recognises the plugin's forms by `metadata[MARKER]`.
+ * The dialog is an OpenCode session form with one field, which chooses the
+ * action. The form is also the transport the TUI entry hooks into: it
+ * recognises the plugin's forms by `metadata[MARKER]`.
  */
 import { ERROR_SUMMARY_MAX } from "./constants.js";
 import { formatModelRef } from "./model.js";
-import { ACTION_CONTINUE, ACTION_CONTINUE_MODEL, ACTION_STOP, FIELD_ACTION, FIELD_STOP_MODE, FORM_KIND, MARKER, PHASE_ASKING, STOP_NORETURN, STOP_RETURN, } from "./shared.js";
+import { ACTION_CONTINUE, ACTION_CONTINUE_MODEL, ACTION_STOP, FIELD_ACTION, FORM_KIND, MARKER, PHASE_ASKING } from "./shared.js";
 export function buildFormFields(input, t) {
     const model = formatModelRef(input.model);
-    const fields = [
+    return [
         {
             key: FIELD_ACTION,
             title: t.actionTitle,
@@ -24,21 +23,6 @@ export function buildFormFields(input, t) {
             ],
         },
     ];
-    if (input.isChild) {
-        fields.push({
-            key: FIELD_STOP_MODE,
-            title: t.stopModeTitle,
-            type: "string",
-            required: true,
-            // OpenCode requires a condition to name an earlier field and one of its declared options.
-            when: [{ key: FIELD_ACTION, op: "eq", value: ACTION_STOP }],
-            options: [
-                { value: STOP_RETURN, label: t.returnLabel, description: t.returnDescription },
-                { value: STOP_NORETURN, label: t.noreturnLabel, description: t.noreturnDescription },
-            ],
-        });
-    }
-    return fields;
 }
 /** Form metadata: the marker the TUI entry looks for, and the message the TUI shows above the fields. */
 export function buildFormMetadata(input, t) {
@@ -62,22 +46,21 @@ export function dialogMessage(input, t) {
     return lines.join("\n");
 }
 /**
- * Reads the reply. Unknown or missing values fall back to the action OpenCode
- * would take without the plugin: stop, and for a subagent a normal return.
- * Returns `undefined` when the reply names no action at all.
+ * Reads the reply. Returns `undefined` when the reply names no action; the
+ * caller treats that as stop, the action OpenCode would take without the
+ * plugin.
  */
-export function parseAnswer(answer, isChild) {
+export function parseAnswer(answer) {
     if (!answer)
         return undefined;
     const action = answer[FIELD_ACTION];
     if (action === ACTION_CONTINUE)
-        return { action: "continue" };
+        return ACTION_CONTINUE;
     if (action === ACTION_CONTINUE_MODEL)
-        return { action: "continue-model" };
+        return ACTION_CONTINUE_MODEL;
     if (action !== ACTION_STOP)
         return undefined;
-    const mode = answer[FIELD_STOP_MODE];
-    return { action: "stop", stopMode: isChild && mode === STOP_NORETURN ? "noreturn" : "return" };
+    return ACTION_STOP;
 }
 /** One line with the error's type, status and message, cut to a length the dialog can show. */
 export function errorSummary(error) {

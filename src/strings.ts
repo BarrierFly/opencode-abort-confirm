@@ -26,13 +26,8 @@ export interface Strings {
   continueModelDescription: string
   stopLabel: string
   stopDescriptionMain: string
+  /** Says that the subagent reports the failure to its parent as OpenCode normally does. */
   stopDescriptionChild: string
-  /** Title of the subagent-only field choosing between return and no return. */
-  stopModeTitle: string
-  returnLabel: string
-  returnDescription: string
-  noreturnLabel: string
-  noreturnDescription: string
   /**
    * Replaces a subagent report in the parent's context for the step the
    * report itself triggers, so the parent does not act on it yet.
@@ -63,13 +58,7 @@ const en: Strings = {
     "After you submit, OpenCode's model picker opens for this session. The failed step is retried as-is once the model is switched.",
   stopLabel: "Stop the session",
   stopDescriptionMain: "Let the session end with the error, as OpenCode would without this plugin.",
-  stopDescriptionChild: "End the subagent with the error. Choose below whether it reports back to its parent.",
-  stopModeTitle: "Report back to the parent session?",
-  returnLabel: "Return normally (wakes the main agent)",
-  returnDescription: "Deliver the failure to the parent as OpenCode normally does.",
-  noreturnLabel: "No return (does not wake the main agent)",
-  noreturnDescription:
-    "Keep the failure report in the parent's history but set it aside; the parent sees it on its next run, not now.",
+  stopDescriptionChild: "End the subagent with the error; it reports the failure to its parent as OpenCode normally does.",
   placeholder:
     "A background result for this session was set aside by the user: do not act on it or redo the work it stands for. It is not new input. Carry on only with work of your own that is still pending; if none is, end your turn briefly, without using tools.",
   triggerDescription: "abort-confirm: resuming the failed step",
@@ -93,12 +82,7 @@ const zhCN: Strings = {
   continueModelDescription: "提交后会为该会话打开 OpenCode 的模型选择器；切换模型后立即原样重跑失败的这一步。",
   stopLabel: "停止会话",
   stopDescriptionMain: "让会话以错误结束，与未安装本插件时一致。",
-  stopDescriptionChild: "让子代理以错误结束。是否向主代理返回请在下面选择。",
-  stopModeTitle: "是否返回主代理会话？",
-  returnLabel: "正常返回（会唤醒主代理）",
-  returnDescription: "按 OpenCode 原本的方式把失败报告给主代理。",
-  noreturnLabel: "不返回（不唤醒主代理）",
-  noreturnDescription: "失败报告照常写入主代理的历史但暂不处理；主代理下次运行时才会看到，现在不会。",
+  stopDescriptionChild: "让子代理以错误结束；失败报告按 OpenCode 原本的方式返回给主代理。",
   placeholder:
     "本会话的一条后台结果已被用户搁置：不要处理它，也不要重做它所对应的工作。它不是新的输入。只继续你自己尚未完成的工作；若没有，请简短地结束本轮，不要调用工具。",
   triggerDescription: "abort-confirm：重新运行失败的那一步",

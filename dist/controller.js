@@ -205,16 +205,16 @@ export function createController(deps) {
             hold.phase = PHASE_PARKED;
             return await parked(hold);
         }
-        const answer = parseAnswer(result.state.answer, hold.isChild);
-        if (answer?.action === "continue")
+        const action = parseAnswer(result.state.answer);
+        if (action === "continue")
             return { type: "continue" };
-        if (answer?.action === "continue-model") {
+        if (action === "continue-model") {
             // The user switches the session's model with OpenCode's own picker; the
             // TUI entry reports back through metadata when the form cannot.
             hold.phase = PHASE_AWAITING_MODEL;
             return fromSignal(await hold.signals.next());
         }
-        return { type: "stop", stopMode: answer?.action === "stop" ? answer.stopMode : "return" };
+        return { type: "stop" };
     }
     async function parked(hold) {
         for (;;) {
@@ -274,13 +274,9 @@ export function createController(deps) {
                 return;
             case "stop":
             case "timeout":
+                // The normal path: nothing is set aside, and a subagent reports as usual.
                 state.released.add(hold.sessionID);
-                if (outcome.type === "stop" && outcome.stopMode === "noreturn" && hold.isChild) {
-                    setAside(hold.sessionID, true);
-                }
-                else {
-                    show(hold.sessionID);
-                }
+                show(hold.sessionID);
                 event.decision = { retry: false };
                 return;
             case "released-by-prompt":
@@ -350,15 +346,17 @@ export function createController(deps) {
     async function settleReactive(hold, outcome) {
         switch (outcome.type) {
             case "continue":
+                // The report stays set aside until this execution ends some other way, so
+                // the parent does not act on a failure being retried.
                 await admitTrigger(hold.sessionID);
                 return;
             case "stop":
             case "timeout":
-                if (hold.isChild && !(outcome.type === "stop" && outcome.stopMode === "noreturn")) {
-                    // A normal return: the report is already in the parent's history; let the parent run so it reads it.
-                    show(hold.sessionID);
+                // The normal path. The report is already in the parent's history: show it
+                // again and let the parent run so it reads it.
+                show(hold.sessionID);
+                if (hold.isChild)
                     await admitTrigger(hold.parentID);
-                }
                 return;
             case "released-by-prompt":
             case "abandoned":

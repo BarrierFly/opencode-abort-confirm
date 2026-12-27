@@ -105,6 +105,14 @@ function retryEvent(sessionID, overrides = {}) {
   return { sessionID, agent: "build", model: MODEL, error: ERROR, attempt: 2, decision: { retry: false }, ...overrides }
 }
 
+/** The failure report OpenCode delivers to the parent when a subagent ends with an error. */
+const REPORT = {
+  id: "msg_report",
+  role: "user",
+  content: '<background-result kind="subagent" sessionID="ses_child" state="error">boom</background-result>',
+  metadata: { source: "subagent", childID: "ses_child", agent: "general", state: "error" },
+}
+
 // ---------------------------------------------------------------------------
 // Retry hook
 // ---------------------------------------------------------------------------
@@ -186,33 +194,22 @@ test("gives up on the model of a main agent when the user stops", async (t) => {
   assert.equal(h.controller.state.released.has("ses_main"), false)
 })
 
-test("a subagent that stops with a normal return reports as usual", async (t) => {
+test("a subagent that stops reports as usual", async (t) => {
   const h = harness(t)
   const event = retryEvent("ses_child")
   const pending = h.controller.handleRetry(event)
   const form = await h.until(() => h.pendingForm("ses_child"), "dialog")
-  assert.equal(form.input.fields.length, 2)
-  await h.reply(form.id, { action: "stop", stopMode: "return" })
+  // One field: stopping has no return choice.
+  assert.equal(form.input.fields.length, 1)
+  await h.reply(form.id, { action: "stop" })
   await pending
   assert.deepEqual(event.decision, { retry: false })
   assert.equal(h.controller.state.deferred.has("ses_child"), false)
+
   await h.event("session.execution.failed", { sessionID: "ses_child", error: ERROR })
   await new Promise((resolve) => setTimeout(resolve, 20))
-  assert.equal(h.controller.state.deferred.has("ses_child"), false)
-  assert.equal(h.of("form.create").length, 1)
-})
-
-test("a subagent that stops without a return has its report set aside in the parent", async (t) => {
-  const h = harness(t)
-  const event = retryEvent("ses_child")
-  const pending = h.controller.handleRetry(event)
-  const form = await h.until(() => h.pendingForm("ses_child"), "dialog")
-  await h.reply(form.id, { action: "stop", stopMode: "noreturn" })
-  await pending
-  assert.deepEqual(event.decision, { retry: false })
-  assert.equal(h.controller.state.deferred.has("ses_child"), true)
-
-  await h.event("session.execution.failed", { sessionID: "ses_child", error: ERROR })
+  assert.equal(h.of("form.create").length, 1, "no second dialog")
+  // The failure report reaches the parent's model untouched.
   const report = {
     id: "msg_report",
     role: "user",
@@ -221,8 +218,8 @@ test("a subagent that stops without a return has its report set aside in the par
   }
   const context = { sessionID: "ses_main", messages: [{ id: "msg_u", role: "user", content: "work" }, report] }
   h.controller.handleContext(context)
-  assert.equal(context.messages[1].content, strings("en").placeholder)
-  assert.equal(h.of("synthetic").length, 0, "the parent is not woken")
+  assert.equal(context.messages[1], report)
+  assert.equal(h.of("synthetic").length, 0, "the report itself wakes the parent")
 })
 
 test("a dismissed dialog keeps the session parked until a prompt arrives", async (t) => {
@@ -381,7 +378,7 @@ test("an unanswered dialog lets the session end once the timeout passes", async 
   assert.deepEqual(event.decision, { retry: false })
   assert.ok(h.of("form.cancel").some((call) => call[1] === form.id))
   assert.equal(h.controller.state.released.has("ses_child"), true)
-  assert.equal(h.controller.state.deferred.has("ses_child"), false, "a timeout is a normal return")
+  assert.equal(h.controller.state.deferred.has("ses_child"), false, "a timeout is a stop: the report is delivered")
 })
 
 test("a reply the form state reports before its event still releases the hold", async (t) => {
@@ -458,7 +455,7 @@ test("a failure that bypassed the hook asks afterwards and re-runs the step on c
   assert.deepEqual(h.controller.pending(), [])
 })
 
-test("a subagent failure that bypassed the hook sets its report aside until the user returns it", async (t) => {
+test("a subagent failure that bypassed the hook sets its report aside until the user stops it", async (t) => {
   const h = harness(t)
   // The earliest signal of a failing step marks the child before the report is delivered.
   await h.event("session.step.failed", { sessionID: "ses_child", assistantMessageID: "msg_a", error: ERROR })
@@ -467,20 +464,30 @@ test("a subagent failure that bypassed the hook sets its report aside until the 
   const form = await h.until(() => h.pendingForm("ses_child"), "dialog")
   assert.equal(h.controller.state.deferred.has("ses_child"), true)
 
-  await h.reply(form.id, { action: "stop", stopMode: "return" })
+  // Stop: the normal path. The report is shown again and the parent is woken to read it.
+  await h.reply(form.id, { action: "stop" })
   await h.until(() => h.of("synthetic").length === 1, "parent wake")
   assert.equal(h.of("synthetic")[0][1], "ses_main")
   assert.equal(h.controller.state.deferred.has("ses_child"), false)
+  const context = { sessionID: "ses_main", messages: [{ ...REPORT }] }
+  const before = context.messages
+  h.controller.handleContext(context)
+  assert.equal(context.messages, before, "the context is left alone")
+  assert.equal(context.messages[0].content, REPORT.content)
 })
 
-test("a subagent failure the user does not return leaves the parent alone", async (t) => {
+test("continuing a subagent after a bypassed failure leaves the parent alone", async (t) => {
   const h = harness(t)
   await h.event("session.execution.failed", { sessionID: "ses_child", error: ERROR })
   const form = await h.until(() => h.pendingForm("ses_child"), "dialog")
-  await h.reply(form.id, { action: "stop", stopMode: "noreturn" })
-  await new Promise((resolve) => setTimeout(resolve, 20))
-  assert.equal(h.of("synthetic").length, 0)
+  await h.reply(form.id, { action: "continue" })
+  await h.until(() => h.of("synthetic").length === 1, "child resume")
+  // Only the child is woken; its report stays set aside while it is retried.
+  assert.equal(h.of("synthetic")[0][1], "ses_child")
   assert.equal(h.controller.state.deferred.has("ses_child"), true)
+  const context = { sessionID: "ses_main", messages: [{ ...REPORT }] }
+  h.controller.handleContext(context)
+  assert.equal(context.messages[0].content, strings("en").placeholder)
 })
 
 test("a dismissed reactive dialog leaves the report set aside", async (t) => {
@@ -542,11 +549,12 @@ test("a step that ended with an error keeps the mark", async (t) => {
   assert.equal(h.controller.state.deferred.has("ses_child"), true)
 })
 
-test("a new execution of the child keeps an earlier no-return until it ends some other way", async (t) => {
+test("a continued child's earlier report stays set aside until its new execution ends some other way", async (t) => {
   const h = harness(t)
   await h.event("session.execution.failed", { sessionID: "ses_child", error: ERROR })
   const form = await h.until(() => h.pendingForm("ses_child"), "dialog")
-  await h.reply(form.id, { action: "stop", stopMode: "noreturn" })
+  await h.reply(form.id, { action: "continue" })
+  await h.until(() => h.of("synthetic").length === 1, "child resume")
   // The report is already in the parent's inbox; the child running again must not uncover it,
   // not even once a step of the new run has succeeded.
   await h.event("session.execution.started", { sessionID: "ses_child" })
@@ -573,10 +581,10 @@ test("a stop by hand ends an earlier set-aside", async (t) => {
   await h.event("session.step.failed", { sessionID: "ses_child", error: ERROR })
   await h.event("session.execution.failed", { sessionID: "ses_child", error: ERROR })
   const form = await h.until(() => h.pendingForm("ses_child"), "dialog")
-  await h.reply(form.id, { action: "stop", stopMode: "noreturn" })
+  await h.reply(form.id, { action: "continue" })
   assert.equal(h.controller.state.deferred.has("ses_child"), true)
 
-  // The user runs the child again and stops it: the parent is told it was cancelled.
+  // The continued child is stopped by hand: the parent is told it was cancelled.
   await h.event("session.execution.started", { sessionID: "ses_child" })
   await h.event("session.step.failed", { sessionID: "ses_child", error: { type: "aborted", message: "Step interrupted" } })
   await h.event("session.execution.interrupted", { sessionID: "ses_child", reason: "user" })

@@ -24,13 +24,8 @@ export interface Strings {
     continueModelDescription: string;
     stopLabel: string;
     stopDescriptionMain: string;
+    /** Says that the subagent reports the failure to its parent as OpenCode normally does. */
     stopDescriptionChild: string;
-    /** Title of the subagent-only field choosing between return and no return. */
-    stopModeTitle: string;
-    returnLabel: string;
-    returnDescription: string;
-    noreturnLabel: string;
-    noreturnDescription: string;
     /**
      * Replaces a subagent report in the parent's context for the step the
      * report itself triggers, so the parent does not act on it yet.

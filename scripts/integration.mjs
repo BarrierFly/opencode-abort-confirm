@@ -9,10 +9,10 @@
  * in the retry hook and open a form. Replying "continue" must re-run the step
  * with exactly the same request body, which the mock then answers.
  *
- * Scenario 2 (subagent, stop without return): a child session hits the same
- * rejection. Replying "stop / no return" ends the child; the failure report
- * reaches the parent's history, but the parent's next request must carry the
- * placeholder instead of the report.
+ * Scenario 2 (subagent, stop): a child session hits the same rejection and
+ * is held. While it is held the parent is not told of the failure; replying
+ * "stop" ends the child, and the parent's next request must carry the failure
+ * report as OpenCode normally delivers it.
  *
  * Scenario 3 (reactive): three `length` finishes exhaust OpenCode's output
  * limit continuations, a failure that never enters the retry hook. The plugin
@@ -305,7 +305,8 @@ try {
   assert.deepEqual(mainRequests[0].body.messages, mainRequests[1].body.messages, "the retry must resend the same request")
 
   // -------------------------------------------------------------------------
-  // Scenario 2: subagent stops without returning to the parent
+  // Scenario 2: subagent stops; the parent is told while it was held, and
+  // reads the failure report once it is stopped
   // -------------------------------------------------------------------------
   requests.length = 0
   scenario.mode = "subagent"
@@ -316,24 +317,22 @@ try {
     return page.data[0]
   }, "subagent child session")
   const childForm = await pendingForm(childSession.id)
-  assert.equal(childForm.fields.length, 2, "a subagent is offered the return choice as well")
-  const rootBusyBefore = await client.session.get({ sessionID: root.id })
-  assert.notEqual(rootBusyBefore.outcome, "failed")
-  await client.session.form.reply({
-    sessionID: childSession.id,
-    formID: childForm.id,
-    answer: { action: "stop", stopMode: "noreturn" },
-  })
+  assert.equal(childForm.fields.length, 1, "stopping has no return choice")
+  assert.notEqual((await client.session.get({ sessionID: root.id })).outcome, "failed")
+  assert.ok(
+    !requests.some((request) => request.kind === "parent" && userText(request.body).includes('state="error"')),
+    "while the child is held, the parent is not told of the failure",
+  )
+  await client.session.form.reply({ sessionID: childSession.id, formID: childForm.id, answer: { action: "stop" } })
   await client.session.wait({ sessionID: childSession.id })
-  await wait(async () => (await client.session.get({ sessionID: childSession.id })).outcome, "child outcome")
+  await wait(() => requests.some((request) => request.kind === "parent" && userText(request.body).includes('state="error"')), "parent woken with the report")
   assert.equal((await client.session.get({ sessionID: childSession.id })).outcome, "failed")
-  await client.session.wait({ sessionID: root.id })
-  await wait(() => requests.some((request) => request.kind === "parent" && userText(request.body).includes("DONE")), "parent step")
 
+  // Stop takes OpenCode's normal path: the report reaches the parent's model untouched.
   const afterReport = requests.filter((request) => request.kind === "parent").at(-1)
   const afterText = userText(afterReport.body)
-  assert.ok(!afterText.includes('state="error"'), "the parent must not see the failure report")
-  assert.match(afterText, /set aside by the user/, "the report is replaced by the placeholder")
+  assert.ok(afterText.includes('kind="subagent"') && afterText.includes('state="error"'), "the parent reads the failure report")
+  assert.ok(!afterText.includes("set aside by the user"), "nothing is set aside when the user stops the subagent")
   const childMessages = await listMessages(childSession.id)
   assert.ok(finalAssistant(childMessages)?.error, "the child step is recorded as failed")
 
@@ -368,7 +367,7 @@ try {
     "the resume trigger must not reach the model",
   )
 
-  console.log("PASS: abort-confirm integration (hold, no return, reactive)")
+  console.log("PASS: abort-confirm integration (hold, subagent stop, reactive)")
   console.log(`  workdir: ${work}`)
 } catch (error) {
   console.error("FAIL: abort-confirm integration")

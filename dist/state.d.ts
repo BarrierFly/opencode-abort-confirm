@@ -37,10 +37,11 @@ export interface State {
      */
     readonly deferred: Set<string>;
     /**
-     * The set-asides that were decided rather than pre-marked: the user chose
-     * "no return" or moved on, or the child failed for good. Unlike a pre-mark,
-     * which a successful retry of the step clears, these last until the child's
-     * next execution ends some other way.
+     * The set-asides that were decided rather than pre-marked: the child failed
+     * for good and the user has not stopped it — the dialog is open, the child
+     * was continued, or the user moved on. Unlike a pre-mark, which a successful
+     * retry of the step clears, these last until the child's next execution ends
+     * some other way.
      */
     readonly decided: Set<string>;
     /** Sessions the user stopped; the execution failure that follows must not ask again. */

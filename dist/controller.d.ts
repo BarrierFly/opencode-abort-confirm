@@ -24,9 +24,10 @@ import { type State } from "./state.js";
 import type { ContextEvent, DomainEvent, FormDomain, FormState, RetryEvent, SessionDomain } from "./types.js";
 export type Outcome = {
     type: "continue";
-} | {
+}
+/** OpenCode's own path: the execution ends with the error and a subagent reports to its parent as usual. */
+ | {
     type: "stop";
-    stopMode: "return" | "noreturn";
 }
 /** A prompt arrived for a parked session: give the failed step up so the prompt runs. */
  | {

@@ -2,7 +2,7 @@ import test from "node:test"
 import assert from "node:assert/strict"
 
 import { buildFormFields, buildFormMetadata, dialogMessage, errorSummary, parseAnswer } from "../src/form.ts"
-import { ACTION_CONTINUE, ACTION_CONTINUE_MODEL, ACTION_STOP, FIELD_ACTION, FIELD_STOP_MODE, MARKER, STOP_NORETURN, STOP_RETURN } from "../src/shared.ts"
+import { ACTION_CONTINUE, ACTION_CONTINUE_MODEL, ACTION_STOP, FIELD_ACTION, MARKER } from "../src/shared.ts"
 import { strings } from "../src/strings.ts"
 
 const en = strings("en")
@@ -23,18 +23,15 @@ test("a main agent gets the three actions", () => {
   assert.equal(action.options[2].description, en.stopDescriptionMain)
 })
 
-test("a subagent gets a return choice that only shows for stop", () => {
+test("a subagent gets the same three actions; stop says the failure is reported to the parent", () => {
   const fields = buildFormFields({ isChild: true, model }, en)
-  assert.equal(fields.length, 2)
-  const stopMode = fields[1]
-  assert.equal(stopMode.key, FIELD_STOP_MODE)
-  assert.equal(stopMode.required, true)
-  assert.deepEqual(stopMode.when, [{ key: FIELD_ACTION, op: "eq", value: ACTION_STOP }])
+  assert.equal(fields.length, 1)
   assert.deepEqual(
-    stopMode.options.map((option) => option.value),
-    [STOP_RETURN, STOP_NORETURN],
+    fields[0].options.map((option) => option.value),
+    [ACTION_CONTINUE, ACTION_CONTINUE_MODEL, ACTION_STOP],
   )
   assert.equal(fields[0].options[2].description, en.stopDescriptionChild)
+  assert.match(en.stopDescriptionChild, /reports the failure to its parent/)
 })
 
 test("every condition names an earlier field and one of its options", () => {
@@ -74,27 +71,16 @@ test("error summary is one trimmed line", () => {
 })
 
 test("parses each action", () => {
-  assert.deepEqual(parseAnswer({ action: ACTION_CONTINUE }, false), { action: "continue" })
-  assert.deepEqual(parseAnswer({ action: ACTION_CONTINUE_MODEL }, false), { action: "continue-model" })
-  assert.deepEqual(parseAnswer({ action: ACTION_STOP }, false), { action: "stop", stopMode: "return" })
-  assert.deepEqual(parseAnswer({ action: ACTION_STOP, stopMode: STOP_RETURN }, true), { action: "stop", stopMode: "return" })
-  assert.deepEqual(parseAnswer({ action: ACTION_STOP, stopMode: STOP_NORETURN }, true), { action: "stop", stopMode: "noreturn" })
+  assert.equal(parseAnswer({ action: ACTION_CONTINUE }), ACTION_CONTINUE)
+  assert.equal(parseAnswer({ action: ACTION_CONTINUE_MODEL }), ACTION_CONTINUE_MODEL)
+  assert.equal(parseAnswer({ action: ACTION_STOP }), ACTION_STOP)
 })
 
-test("a main agent cannot choose no return", () => {
-  assert.deepEqual(parseAnswer({ action: ACTION_STOP, stopMode: STOP_NORETURN }, false), { action: "stop", stopMode: "return" })
-})
-
-test("a missing stop mode is a normal return", () => {
-  assert.deepEqual(parseAnswer({ action: ACTION_STOP }, true), { action: "stop", stopMode: "return" })
-  assert.deepEqual(parseAnswer({ action: ACTION_STOP, stopMode: "bogus" }, true), { action: "stop", stopMode: "return" })
-})
-
-test("a reply without an action is no reply", () => {
-  assert.equal(parseAnswer(undefined, false), undefined)
-  assert.equal(parseAnswer({}, false), undefined)
-  assert.equal(parseAnswer({ action: "something-else" }, true), undefined)
-  assert.equal(parseAnswer({ action: ["continue"] }, false), undefined)
+test("a reply without an action is no reply, which the caller treats as stop", () => {
+  assert.equal(parseAnswer(undefined), undefined)
+  assert.equal(parseAnswer({}), undefined)
+  assert.equal(parseAnswer({ action: "something-else" }), undefined)
+  assert.equal(parseAnswer({ action: ["continue"] }), undefined)
 })
 
 test("both languages have the same shape", () => {

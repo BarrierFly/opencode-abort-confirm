@@ -11,16 +11,13 @@ export declare const MARKER = "abort-confirm";
 export declare const FORM_KIND = "session-aborted";
 /** Text of the synthetic message that re-runs a failed step. The `context` hook strips it before the model sees it. */
 export declare const TRIGGER_TEXT = "[abort-confirm] resume";
-/** Form field keys. */
+/** Form field key; the dialog has the one field. */
 export declare const FIELD_ACTION = "action";
-export declare const FIELD_STOP_MODE = "stopMode";
-/** Values of the `action` field. */
+/** Values of the `action` field. Stopping a subagent reports to its parent as OpenCode normally does. */
 export declare const ACTION_CONTINUE = "continue";
 export declare const ACTION_CONTINUE_MODEL = "continue-model";
 export declare const ACTION_STOP = "stop";
-/** Values of the `stopMode` field (subagents only). */
-export declare const STOP_RETURN = "return";
-export declare const STOP_NORETURN = "noreturn";
+export type Action = typeof ACTION_CONTINUE | typeof ACTION_CONTINUE_MODEL | typeof ACTION_STOP;
 /**
  * Server-side state machine of the interaction, mirrored in `form.metadata[MARKER]`
  * so a client can tell which phase a form belongs to.

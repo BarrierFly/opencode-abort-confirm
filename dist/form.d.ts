@@ -1,21 +1,13 @@
 /**
  * The dialog: form fields, metadata and answer parsing.
  *
- * The dialog is an OpenCode session form. Its first field chooses the action;
- * a subagent gets a second field, shown only for "stop", choosing between a
- * normal return and no return. The form is also the transport the TUI entry
- * hooks into: it recognises the plugin's forms by `metadata[MARKER]`.
+ * The dialog is an OpenCode session form with one field, which chooses the
+ * action. The form is also the transport the TUI entry hooks into: it
+ * recognises the plugin's forms by `metadata[MARKER]`.
  */
+import type { Action } from "./shared.js";
 import type { Strings } from "./strings.js";
 import type { FormStringField, FormValue, ModelRef, SessionErrorInfo } from "./types.js";
-export type Answer = {
-    action: "continue";
-} | {
-    action: "continue-model";
-} | {
-    action: "stop";
-    stopMode: "return" | "noreturn";
-};
 export interface FormInput {
     isChild: boolean;
     error: SessionErrorInfo;
@@ -31,10 +23,10 @@ export declare function buildFormFields(input: {
 export declare function buildFormMetadata(input: FormInput, t: Strings): Record<string, unknown>;
 export declare function dialogMessage(input: FormInput, t: Strings): string;
 /**
- * Reads the reply. Unknown or missing values fall back to the action OpenCode
- * would take without the plugin: stop, and for a subagent a normal return.
- * Returns `undefined` when the reply names no action at all.
+ * Reads the reply. Returns `undefined` when the reply names no action; the
+ * caller treats that as stop, the action OpenCode would take without the
+ * plugin.
  */
-export declare function parseAnswer(answer: Record<string, FormValue | undefined> | undefined, isChild: boolean): Answer | undefined;
+export declare function parseAnswer(answer: Record<string, FormValue | undefined> | undefined): Action | undefined;
 /** One line with the error's type, status and message, cut to a length the dialog can show. */
 export declare function errorSummary(error: SessionErrorInfo | undefined): string;

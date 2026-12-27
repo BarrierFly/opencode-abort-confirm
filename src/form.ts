@@ -1,33 +1,17 @@
 /**
  * The dialog: form fields, metadata and answer parsing.
  *
- * The dialog is an OpenCode session form. Its first field chooses the action;
- * a subagent gets a second field, shown only for "stop", choosing between a
- * normal return and no return. The form is also the transport the TUI entry
- * hooks into: it recognises the plugin's forms by `metadata[MARKER]`.
+ * The dialog is an OpenCode session form with one field, which chooses the
+ * action. The form is also the transport the TUI entry hooks into: it
+ * recognises the plugin's forms by `metadata[MARKER]`.
  */
 
 import { ERROR_SUMMARY_MAX } from "./constants.ts"
 import { formatModelRef } from "./model.ts"
-import {
-  ACTION_CONTINUE,
-  ACTION_CONTINUE_MODEL,
-  ACTION_STOP,
-  FIELD_ACTION,
-  FIELD_STOP_MODE,
-  FORM_KIND,
-  MARKER,
-  PHASE_ASKING,
-  STOP_NORETURN,
-  STOP_RETURN,
-} from "./shared.ts"
+import { ACTION_CONTINUE, ACTION_CONTINUE_MODEL, ACTION_STOP, FIELD_ACTION, FORM_KIND, MARKER, PHASE_ASKING } from "./shared.ts"
+import type { Action } from "./shared.ts"
 import type { Strings } from "./strings.ts"
 import type { FormStringField, FormValue, ModelRef, SessionErrorInfo } from "./types.ts"
-
-export type Answer =
-  | { action: "continue" }
-  | { action: "continue-model" }
-  | { action: "stop"; stopMode: "return" | "noreturn" }
 
 export interface FormInput {
   isChild: boolean
@@ -39,7 +23,7 @@ export interface FormInput {
 
 export function buildFormFields(input: { isChild: boolean; model?: ModelRef }, t: Strings): FormStringField[] {
   const model = formatModelRef(input.model)
-  const fields: FormStringField[] = [
+  return [
     {
       key: FIELD_ACTION,
       title: t.actionTitle,
@@ -52,21 +36,6 @@ export function buildFormFields(input: { isChild: boolean; model?: ModelRef }, t
       ],
     },
   ]
-  if (input.isChild) {
-    fields.push({
-      key: FIELD_STOP_MODE,
-      title: t.stopModeTitle,
-      type: "string",
-      required: true,
-      // OpenCode requires a condition to name an earlier field and one of its declared options.
-      when: [{ key: FIELD_ACTION, op: "eq", value: ACTION_STOP }],
-      options: [
-        { value: STOP_RETURN, label: t.returnLabel, description: t.returnDescription },
-        { value: STOP_NORETURN, label: t.noreturnLabel, description: t.noreturnDescription },
-      ],
-    })
-  }
-  return fields
 }
 
 /** Form metadata: the marker the TUI entry looks for, and the message the TUI shows above the fields. */
@@ -90,21 +59,17 @@ export function dialogMessage(input: FormInput, t: Strings): string {
 }
 
 /**
- * Reads the reply. Unknown or missing values fall back to the action OpenCode
- * would take without the plugin: stop, and for a subagent a normal return.
- * Returns `undefined` when the reply names no action at all.
+ * Reads the reply. Returns `undefined` when the reply names no action; the
+ * caller treats that as stop, the action OpenCode would take without the
+ * plugin.
  */
-export function parseAnswer(
-  answer: Record<string, FormValue | undefined> | undefined,
-  isChild: boolean,
-): Answer | undefined {
+export function parseAnswer(answer: Record<string, FormValue | undefined> | undefined): Action | undefined {
   if (!answer) return undefined
   const action = answer[FIELD_ACTION]
-  if (action === ACTION_CONTINUE) return { action: "continue" }
-  if (action === ACTION_CONTINUE_MODEL) return { action: "continue-model" }
+  if (action === ACTION_CONTINUE) return ACTION_CONTINUE
+  if (action === ACTION_CONTINUE_MODEL) return ACTION_CONTINUE_MODEL
   if (action !== ACTION_STOP) return undefined
-  const mode = answer[FIELD_STOP_MODE]
-  return { action: "stop", stopMode: isChild && mode === STOP_NORETURN ? "noreturn" : "return" }
+  return ACTION_STOP
 }
 
 /** One line with the error's type, status and message, cut to a length the dialog can show. */
