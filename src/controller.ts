@@ -87,11 +87,11 @@ export function createController(deps: Deps): Controller {
   // Helpers
   // -----------------------------------------------------------------------
 
-  async function getSession(sessionID: string): Promise<SessionInfo | undefined> {
+  async function getSession(sessionID: string, options?: { readonly quiet?: boolean }): Promise<SessionInfo | undefined> {
     try {
       return await session.get({ sessionID })
     } catch (error) {
-      log(`could not read session ${sessionID}: ${describe(error)}`)
+      if (!options?.quiet) log(`could not read session ${sessionID}: ${describe(error)}`)
       return undefined
     }
   }
@@ -449,9 +449,10 @@ export function createController(deps: Deps): Controller {
 
   async function handleEvent(raw: DomainEvent): Promise<void> {
     if (disposed || !isRecord(raw) || typeof raw.type !== "string") return
-    if (!ownLocation(raw)) return
     const data = isRecord(raw.data) ? raw.data : {}
     const sessionID = typeof data.sessionID === "string" ? data.sessionID : undefined
+    if (!(await ownLocation(raw, sessionID))) return
+    if (disposed) return
     const hold = sessionID ? state.holds.get(sessionID) : undefined
 
     switch (raw.type) {
@@ -549,10 +550,30 @@ export function createController(deps: Deps): Controller {
     })()
   }
 
-  function ownLocation(event: DomainEvent): boolean {
+  /**
+   * The global event stream delivers every location's events to every
+   * instance, and some events (`session.execution.failed`) carry no location
+   * of their own. Those are attributed through the session they name.
+   */
+  async function ownLocation(event: DomainEvent, sessionID: string | undefined): Promise<boolean> {
     const directory = event.location?.directory
-    if (typeof directory !== "string" || !deps.directory) return true
-    return normalizeDirectory(directory) === normalizeDirectory(deps.directory)
+    if (!deps.directory) return true
+    if (typeof directory === "string") {
+      return normalizeDirectory(directory) === normalizeDirectory(deps.directory)
+    }
+    // Form replies are consumed only by the local dialog waiter and need no lookup.
+    if (!sessionID || event.type === "form.replied" || event.type === "form.cancelled") return true
+    const info = await getSession(sessionID, { quiet: true })
+    const sessionDirectory = info?.location?.directory
+    if (typeof sessionDirectory === "string") {
+      return normalizeDirectory(sessionDirectory) === normalizeDirectory(deps.directory)
+    }
+    // Sessions without a location (e.g. test fixtures or older data) stay
+    // permissive. A deleted session cannot be looked up and its cleanup has no
+    // cross-location side effects; a failed execution whose session is unknown
+    // must not open a dialog.
+    if (!info && event.type === "session.execution.failed") return false
+    return true
   }
 
   // -----------------------------------------------------------------------

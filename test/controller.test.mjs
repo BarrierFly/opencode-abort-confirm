@@ -757,6 +757,69 @@ test("Windows directory differences are ignored on Windows", async (t) => {
   await h.until(() => h.controller.pending().length === 0, "settled")
 })
 
+test("a failure event without a location is ignored for a session of another directory", async (t) => {
+  const h = harness(t)
+  h.sessions.ses_main.location = { directory: "/elsewhere" }
+  await h.controller.handleEvent({
+    type: "session.execution.failed",
+    data: { sessionID: "ses_main", error: ERROR },
+  })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(h.of("form.create").length, 0)
+  assert.deepEqual(h.controller.pending(), [])
+})
+
+test("a failure event without a location still holds a session of this directory", async (t) => {
+  const h = harness(t)
+  h.sessions.ses_main.location = { directory: "/dir/" }
+  await h.controller.handleEvent({
+    type: "session.execution.failed",
+    data: { sessionID: "ses_main", error: ERROR },
+  })
+  const form = await h.until(() => h.pendingForm("ses_main"), "dialog")
+  assert.equal(h.of("form.create").length, 1)
+  await h.reply(form.id, { action: "stop" })
+  await h.until(() => h.controller.pending().length === 0, "settled")
+})
+
+test("a session without location information keeps the permissive behavior", async (t) => {
+  const h = harness(t)
+  await h.controller.handleEvent({
+    type: "session.execution.failed",
+    data: { sessionID: "ses_main", error: ERROR },
+  })
+  const form = await h.until(() => h.pendingForm("ses_main"), "dialog")
+  assert.equal(h.of("form.create").length, 1)
+  await h.reply(form.id, { action: "stop" })
+  await h.until(() => h.controller.pending().length === 0, "settled")
+})
+
+test("a failure event without a location for an unknown session does not open a dialog", async (t) => {
+  const h = harness(t)
+  h.sessions = {}
+  await h.controller.handleEvent({
+    type: "session.execution.failed",
+    data: { sessionID: "ses_missing", error: ERROR },
+  })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(h.of("form.create").length, 0)
+  assert.deepEqual(h.controller.pending(), [])
+  assert.deepEqual(h.logs, [])
+})
+
+test("a deletion event without a location still cleans local state when the session is gone", async (t) => {
+  const h = harness(t)
+  const event = retryEvent("ses_child")
+  const pending = h.controller.handleRetry(event)
+  await h.until(() => h.pendingForm("ses_child"), "dialog")
+  delete h.sessions.ses_child
+  await h.controller.handleEvent({ type: "session.deleted", data: { sessionID: "ses_child" } })
+  await pending
+  assert.deepEqual(event.decision, { retry: false })
+  assert.deepEqual(h.controller.pending(), [])
+  assert.equal(h.of("form.cancel").length, 0, "nothing is left to cancel for a deleted session")
+})
+
 test("a stale released mark does not swallow the next execution's failure", async (t) => {
   const h = harness(t)
   const event = retryEvent("ses_main")
