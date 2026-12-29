@@ -34,6 +34,8 @@ The plugin uses the session `retry` hook, which runs inside the failing step bef
 
 The dialog is an OpenCode session form. The TUI shows it while you view the failing session or any of its ancestors, and marks the session tab for attention. Its message shows the error type, status and message, the session title, the agent and the model.
 
+> **Plugin order matters.** OpenCode calls session hooks in the order plugins appear in the `plugins` array, so that order determines which plugin's decision is final. When using related plugins together (for example rate-limit retry, model fallback, abort-confirm, or output-limit retry), set their order in the configuration to match the priority you expect.
+
 ## Install locally
 
 Add the plugin directory to `opencode.json(c)`:

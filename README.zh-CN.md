@@ -34,6 +34,8 @@ OpenCode 对失败的模型调用最多重试 10 次，然后以错误结束这�
 
 对话框是一个 OpenCode 会话表单。TUI 在你查看失败的会话或其任意祖先时显示它，并给会话标签加上提醒标记。对话框消息显示错误类型、状态码和信息，以及会话标题、代理和模型。
 
+> **请正确设置插件顺序。** OpenCode 按配置中 `plugins` 数组的顺序依次调用会话钩子，这个顺序决定了哪个插件的决定最终生效。同时使用 rate-limit retry、model fallback、abort-confirm、output-limit retry 等相关插件时，请按期望的处理优先级设置它们在配置中的顺序。
+
 ## 本地安装
 
 把插件目录加入 `opencode.json(c)`：
