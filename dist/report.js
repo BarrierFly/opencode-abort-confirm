@@ -9,7 +9,7 @@
  *   report stays in the parent's history and is shown as soon as any later
  *   input starts a step.
  */
-import { MARKER } from "./shared.js";
+import { MARKER, MODEL_FALLBACK_KEY } from "./shared.js";
 /** Whether the message is a trigger the plugin admitted to resume a session. */
 export function isTrigger(message) {
     return markerOf(message)?.trigger === true;
@@ -69,9 +69,10 @@ export function applyContext(messages, deferred, placeholder, options) {
 }
 /**
  * Whether a message is a plugin-injected synthetic trigger/notice rather than
- * new user input. Deliberately conservative: only explicit metadata markers
- * (our own marker, another plugin's `{ trigger: true }` marker, or an explicit
- * synthetic flag/type) qualify, so a real user message is never skipped.
+ * new user input. Deliberately a whitelist: only our own marker, the
+ * model-fallback metadata marker, and OpenCode's own synthetic shapes qualify.
+ * A metadata flag from any other plugin, or a loose top-level flag, is treated
+ * as real input so a third party's real message is never skipped.
  */
 function isSyntheticNotice(message) {
     if (isTrigger(message))
@@ -87,11 +88,10 @@ function isSyntheticNotice(message) {
         return true;
     if (metadata.source === "synthetic")
         return true;
-    if (metadata.trigger === true || metadata.notice === true)
-        return true;
     if (isRecord(metadata[MARKER]))
         return true;
-    return Object.values(metadata).some((value) => isRecord(value) && (value.trigger === true || value.notice === true));
+    const fallback = metadata[MODEL_FALLBACK_KEY];
+    return isRecord(fallback) && (fallback.trigger === true || fallback.notice === true);
 }
 function markerOf(message) {
     const metadata = message.metadata;

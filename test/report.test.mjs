@@ -119,16 +119,45 @@ test("sets aside deferred reports separated by tail plugin triggers and notices"
   assert.equal(result[3], notice)
 })
 
-test("recognises other explicit synthetic notice shapes at the tail", () => {
+test("recognises OpenCode's own synthetic shapes at the tail", () => {
   const flagged = user("msg_s", "synthetic notice", { synthetic: true })
-  const custom = user("msg_c", "plugin notice", { "other-plugin": { notice: true } })
-  for (const synthetic of [flagged, custom, { ...user("msg_t", "notice"), type: "synthetic" }]) {
+  const nested = user("msg_n", "synthetic notice", { synthetic: { kind: "notice" } })
+  const sourced = user("msg_src", "synthetic notice", { source: "synthetic" })
+  for (const synthetic of [flagged, nested, sourced, { ...user("msg_t", "notice"), type: "synthetic" }]) {
     const messages = [report("ses_child"), synthetic]
     const result = applyContext(messages, new Set(["ses_child"]), placeholder)
     assert.equal(result.length, 2)
     assert.equal(result[0].content, placeholder)
     assert.equal(result[1], synthetic)
   }
+})
+
+test("does not skip a message marked by a third-party plugin or a loose top-level flag", () => {
+  const thirdPartyTrigger = user("msg_p", "real plugin message", { "some-plugin": { trigger: true } })
+  const thirdPartyNotice = user("msg_q", "real plugin message", { "some-plugin": { notice: true } })
+  const topLevelNotice = user("msg_r", "real message", { notice: true })
+  const topLevelTrigger = user("msg_s", "real message", { trigger: true })
+  const otherNote = user("msg_t", "real message", { "other-plugin": { notice: false } })
+  for (const message of [thirdPartyTrigger, thirdPartyNotice, topLevelNotice, topLevelTrigger, otherNote]) {
+    const messages = [report("ses_child"), message]
+    assert.equal(applyContext(messages, new Set(["ses_child"]), placeholder), undefined)
+  }
+})
+
+test("keeps skipping the abort-confirm marker and model-fallback trigger or notice", () => {
+  const cases = [
+    user("msg_a", "our marker", { "abort-confirm": { decision: "continue" } }),
+    user("msg_b", "[model-fallback] resume", { "model-fallback": { trigger: true } }),
+    user("msg_c", "model-fallback notice", { "model-fallback": { notice: true } }),
+  ]
+  for (const synthetic of cases) {
+    const result = applyContext([report("ses_child"), synthetic], new Set(["ses_child"]), placeholder)
+    assert.equal(result.length, 2)
+    assert.equal(result[0].content, placeholder)
+    assert.equal(result[1], synthetic)
+  }
+  const notNotice = user("msg_d", "model-fallback data", { "model-fallback": { notice: false } })
+  assert.equal(applyContext([report("ses_child"), notNotice], new Set(["ses_child"]), placeholder), undefined)
 })
 
 test("does not skip an unmarked or real user message after a deferred report", () => {
