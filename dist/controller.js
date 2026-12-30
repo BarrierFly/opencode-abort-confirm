@@ -693,9 +693,14 @@ export function createController(deps) {
         if (!isRecord(marker))
             return;
         const hold = state.holds.get(sessionID);
-        if (hold && hold.phase === PHASE_AWAITING_MODEL && typeof marker.decision === "string") {
+        const awaitingModel = hold?.phase === PHASE_AWAITING_MODEL;
+        if (awaitingModel && typeof marker.decision === "string") {
             hold.signals.push("tui-decision");
         }
+        // Only a decision handoff or a hold waiting for a model switch can leave a
+        // marker worth removing; any other metadata update is just observed.
+        if (typeof marker.decision !== "string" && !awaitingModel)
+            return;
         void (async () => {
             const info = await getSession(sessionID);
             if (!info || !isRecord(info.metadata) || !(MARKER in info.metadata))

@@ -337,6 +337,30 @@ test("continues on a decision the TUI reports through session metadata, then cle
   assert.deepEqual(h.of("update")[0][2], { keep: 1 })
 })
 
+test("a metadata update with a marker but no decision and no awaiting hold does not rewrite the session", async (t) => {
+  const h = harness(t)
+  h.sessions.ses_main.metadata = { keep: 1, [MARKER]: { kind: "session-aborted" } }
+  await h.event("session.metadata.updated", { sessionID: "ses_main", metadata: h.sessions.ses_main.metadata })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(h.of("get").length, 0)
+  assert.equal(h.of("update").length, 0)
+})
+
+test("a metadata update while awaiting a model switch still cleans the marker", async (t) => {
+  const h = harness(t)
+  const event = retryEvent("ses_main")
+  const pending = h.controller.handleRetry(event)
+  const form = await h.until(() => h.pendingForm("ses_main"), "dialog")
+  await h.reply(form.id, { action: "continue-model" })
+  await h.until(() => h.controller.state.holds.get("ses_main")?.phase === PHASE_AWAITING_MODEL, "awaiting model")
+  h.sessions.ses_main.metadata = { keep: 1, [MARKER]: { kind: "session-aborted" } }
+  await h.event("session.metadata.updated", { sessionID: "ses_main", metadata: h.sessions.ses_main.metadata })
+  await h.until(() => h.of("update").length === 1, "metadata cleanup")
+  assert.deepEqual(h.of("update")[0][2], { keep: 1 })
+  await h.event("session.model.selected", { sessionID: "ses_main", model: { providerID: "x", id: "y" } })
+  await pending
+})
+
 test("a model switch outside the waiting phase does not unblock a parked session", async (t) => {
   const h = harness(t)
   const event = retryEvent("ses_main")
