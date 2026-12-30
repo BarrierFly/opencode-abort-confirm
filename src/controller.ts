@@ -19,12 +19,12 @@
  * other sessions while one dialog is open.
  */
 
-import { FALLBACK_WAIT_MS, FALLBACK_WAIT_POLL_MS, FORM_POLL_MS } from "./constants.ts"
+import { CLAIM_TTL_MS, FORM_POLL_MS } from "./constants.ts"
 import type { Config } from "./config.ts"
 import { buildFormFields, buildFormMetadata, parseAnswer } from "./form.ts"
 import { sameRef, toRef } from "./model.ts"
 import { applyContext, isTrigger } from "./report.ts"
-import { MARKER, PHASE_AWAITING_MODEL, PHASE_PARKED, TRIGGER_TEXT } from "./shared.ts"
+import { MARKER, MODEL_FALLBACK_KEY, PHASE_ASKING, PHASE_AWAITING_MODEL, PHASE_PARKED, TRIGGER_TEXT } from "./shared.ts"
 import type { Strings } from "./strings.ts"
 import { createHold, createState, type Hold, type Signal, type State } from "./state.ts"
 import type {
@@ -61,10 +61,6 @@ export interface Deps {
   readonly log: (message: string) => void
   readonly now?: () => number
   readonly pollMs?: number
-  /** How long a reactive failure waits for a fallback model switch; exposed for tests. */
-  readonly fallbackWaitMs?: number
-  /** Poll interval during the fallback coordination window; exposed for tests. */
-  readonly fallbackPollMs?: number
 }
 
 export interface Controller {
@@ -83,15 +79,14 @@ export function createController(deps: Deps): Controller {
   const { config, strings: t, session } = deps
   const log = deps.log
   const pollMs = deps.pollMs ?? FORM_POLL_MS
-  const fallbackWaitMs = Math.max(0, deps.fallbackWaitMs ?? FALLBACK_WAIT_MS)
-  const fallbackPollMs = Math.max(1, deps.fallbackPollMs ?? FALLBACK_WAIT_POLL_MS)
+  const now = (): number => deps.now?.() ?? Date.now()
   const state = createState()
   const formWaiters = new Map<string, (state: FormState) => void>()
   const timers = new Set<ReturnType<typeof setTimeout>>()
   /** The model of each session's current (or most recent) step, from `session.step.started`. */
   const stepModels = new Map<string, ModelRef>()
-  /** Reactive failures waiting out the model-fallback coordination window. */
-  const reactions = new Map<string, ReactionGate>()
+  /** Reactive failures waiting for model-fallback's claim to resolve. */
+  const reactions = new Map<string, Reaction>()
   let disposed = false
 
   // -----------------------------------------------------------------------
@@ -165,21 +160,16 @@ export function createController(deps: Deps): Controller {
     state.decided.delete(sessionID)
   }
 
-  /** Stops a reactive failure that is still waiting for fallback coordination. */
+  /** Stops a reactive failure that is still waiting for the fallback claim. */
   function cancelReaction(sessionID: string, reason: ReactionAbort): void {
-    const gate = reactions.get(sessionID)
-    if (!gate) return
+    const reaction = reactions.get(sessionID)
+    if (!reaction) return
     reactions.delete(sessionID)
-    gate.cancel(reason)
-  }
-
-  /** Re-checks the session's model now instead of waiting for the next poll. */
-  function wakeReaction(sessionID: string): void {
-    reactions.get(sessionID)?.wake()
+    reaction.gate.cancel(reason)
   }
 
   function forgetReaction(sessionID: string, gate: ReactionGate): void {
-    if (reactions.get(sessionID) === gate) reactions.delete(sessionID)
+    if (reactions.get(sessionID)?.gate === gate) reactions.delete(sessionID)
   }
 
   /**
@@ -336,7 +326,7 @@ export function createController(deps: Deps): Controller {
       error,
       ...(model ? { model } : {}),
       ...(info ? { session: info } : {}),
-      now: deps.now?.(),
+      now: now(),
     })
     let outcome: Outcome
     try {
@@ -383,37 +373,43 @@ export function createController(deps: Deps): Controller {
   // Reactive path: the execution already failed
   // -----------------------------------------------------------------------
 
-  type FallbackWaitResult = "takeover" | "cancelled" | "timeout"
+  /**
+   * A claim is fresh while `now - at <= CLAIM_TTL_MS`; an older claim is
+   * treated as absent. Claims and this plugin's own metadata marker are
+   * written read-modify-write without a transaction, so a concurrent write to
+   * a different key can drop one of them; the worst case is that the claim
+   * reads as missing and the dialog opens as usual.
+   */
+  function freshClaim(metadata: unknown): FallbackClaim | undefined {
+    const claim = readClaim(metadata)
+    if (!claim) return undefined
+    return now() - claim.at <= CLAIM_TTL_MS ? claim : undefined
+  }
 
   /**
-   * Waits a short coordination window for another plugin (model-fallback) to
-   * switch the session off the model its failed step ran on. The event stream
-   * has no plugin ordering, so the switch may arrive shortly after the failure
-   * event reaches this plugin. Returns `"takeover"` as soon as the session
-   * model differs from the failed model, `"cancelled"` when a lifecycle event
-   * superseded this failure, or `"timeout"` when the model stayed put (or
-   * could not be read) and the usual dialog should be shown.
+   * Waits for a fresh `switching` claim to resolve, without polling: the gate
+   * wakes on `session.metadata.updated` (a fresh `declined` claim asks, a
+   * refreshed `switching` claim extends the deadline), on a model switch
+   * (takeover), on lifecycle cancellations, and once the claim's TTL runs out
+   * (treated as no claim, so the dialog opens).
    */
-  async function waitForFallback(
-    sessionID: string,
-    failedModel: ModelRef | undefined,
-    info: SessionInfo | undefined,
-    gate: ReactionGate,
-  ): Promise<FallbackWaitResult> {
-    const deadline = Date.now() + fallbackWaitMs
-    let latest = info
+  async function waitForClaim(sessionID: string, reaction: Reaction): Promise<"ask" | "cancelled"> {
     for (;;) {
-      if (disposed || gate.cancelled) return "cancelled"
-      if (failedModel) {
-        const current = toRef(latest?.model)
-        if (current && !sameRef(current, failedModel)) return "takeover"
+      if (disposed || reaction.gate.cancelled) return "cancelled"
+      if (reaction.declined) return "ask"
+      if (reaction.checkModel) {
+        reaction.checkModel = false
+        const fresh = await getSession(sessionID, { quiet: true })
+        if (disposed || reaction.gate.cancelled) return "cancelled"
+        if (switchedModel(fresh, reaction.failedModel)) return "cancelled"
+        continue
       }
-      const remaining = deadline - Date.now()
-      if (remaining <= 0) return "timeout"
-      const step = await gate.wait(Math.min(fallbackPollMs, remaining))
+      const claim = reaction.claim
+      if (!claim) return "ask"
+      const remaining = claim.at + CLAIM_TTL_MS - now()
+      if (remaining <= 0) return "ask"
+      const step = await reaction.gate.wait(remaining)
       if (step === "cancelled" || disposed) return "cancelled"
-      const fresh = await getSession(sessionID, { quiet: true })
-      if (fresh) latest = fresh
     }
   }
 
@@ -435,9 +431,10 @@ export function createController(deps: Deps): Controller {
     }
 
     const gate = new ReactionGate()
-    reactions.set(sessionID, gate)
+    const reaction: Reaction = { gate, declined: false }
+    reactions.set(sessionID, reaction)
 
-    const info = await getSession(sessionID)
+    let info = await getSession(sessionID)
     const aborted = gate.reason
     if (
       disposed ||
@@ -463,21 +460,42 @@ export function createController(deps: Deps): Controller {
       return
     }
 
-    // If the session already switched off the failed step's model,
-    // model-fallback (or a manual switch) took over: ask nothing.
-    const failedModel = stepModel ?? toRef(info?.model)
-    if (failedModel) {
-      const current = toRef(info?.model)
-      if (current && !sameRef(current, failedModel)) {
+    let failedModel = stepModel ?? toRef(info?.model)
+    // Only provider failures are in model-fallback's reactive domain; every
+    // other failure goes straight to the dialog.
+    if (isProviderFailure(error)) {
+      // If the session already switched off the failed step's model,
+      // model-fallback (or a manual switch) took over: ask nothing.
+      if (switchedModel(info, failedModel)) {
         forgetReaction(sessionID, gate)
         return
       }
-    }
-
-    const waited = await waitForFallback(sessionID, failedModel, info, gate)
-    if (waited !== "timeout" || gate.cancelled || disposed) {
-      forgetReaction(sessionID, gate)
-      return
+      let claim = freshClaim(info?.metadata)
+      if (claim?.state !== "switching") {
+        // One re-read right before creating the hold, in case the fallback
+        // claim landed just after the snapshot was taken.
+        const recheck = await getSession(sessionID, { quiet: true })
+        if (disposed || gate.cancelled) {
+          forgetReaction(sessionID, gate)
+          return
+        }
+        if (recheck) info = recheck
+        failedModel = failedModel ?? toRef(info?.model)
+        if (switchedModel(info, failedModel)) {
+          forgetReaction(sessionID, gate)
+          return
+        }
+        claim = freshClaim(info?.metadata)
+      }
+      if (claim?.state === "switching" && !gate.cancelled) {
+        reaction.claim = claim
+        reaction.failedModel = failedModel ?? toRef(info?.model)
+        const waited = await waitForClaim(sessionID, reaction)
+        if (waited === "cancelled" || gate.cancelled || disposed) {
+          forgetReaction(sessionID, gate)
+          return
+        }
+      }
     }
     forgetReaction(sessionID, gate)
 
@@ -488,7 +506,7 @@ export function createController(deps: Deps): Controller {
       error: isRecord(error) ? (error as SessionErrorInfo) : { type: "unknown", message: "" },
       ...(model ? { model } : {}),
       ...(info ? { session: info } : {}),
-      now: deps.now?.(),
+      now: now(),
     })
     let outcome: Outcome
     try {
@@ -628,10 +646,22 @@ export function createController(deps: Deps): Controller {
         // reported, unless the user already decided on an earlier report.
         if (sessionID && data.finish !== "error" && !state.decided.has(sessionID)) state.deferred.delete(sessionID)
         return
-      case "session.model.selected":
-        if (sessionID) wakeReaction(sessionID)
+      case "session.model.selected": {
+        if (sessionID) {
+          const reaction = reactions.get(sessionID)
+          if (reaction) {
+            const selected = toRef(data.model)
+            if (selected && reaction.failedModel && !sameRef(selected, reaction.failedModel)) {
+              cancelReaction(sessionID, "takeover")
+            } else if (!selected) {
+              reaction.checkModel = true
+              reaction.gate.wake()
+            }
+          }
+        }
         if (hold && hold.phase === PHASE_AWAITING_MODEL) hold.signals.push("model-selected")
         return
+      }
       case "session.metadata.updated":
         onMetadata(sessionID, data.metadata)
         return
@@ -654,12 +684,40 @@ export function createController(deps: Deps): Controller {
   }
 
   /**
+   * Applies the claim model-fallback publishes under
+   * `session.metadata["model-fallback"]`. A fresh `switching` claim extends a
+   * hidden wait and silently closes an open dialog so the user cannot answer
+   * while the switch lands; a fresh `declined` claim lets a hidden wait ask.
+   * Claims are read from the event's metadata only; any other shape is ignored.
+   */
+  function onClaimMetadata(sessionID: string, metadata: Record<string, unknown>): void {
+    const claim = freshClaim(metadata)
+    if (!claim) return
+    if (claim.state === "switching") {
+      const reaction = reactions.get(sessionID)
+      if (reaction) {
+        reaction.claim = claim
+        reaction.gate.wake()
+      }
+      const hold = state.holds.get(sessionID)
+      if (hold && hold.phase === PHASE_ASKING) release(sessionID)
+      return
+    }
+    const reaction = reactions.get(sessionID)
+    if (reaction) {
+      reaction.declined = true
+      reaction.gate.wake()
+    }
+  }
+
+  /**
    * The TUI entry reports a decision through `session.metadata[MARKER].decision`
    * when the form cannot express it. The key is removed again so it does not
    * linger in the session's metadata.
    */
   function onMetadata(sessionID: string | undefined, metadata: unknown): void {
     if (!sessionID || !isRecord(metadata)) return
+    onClaimMetadata(sessionID, metadata)
     const marker = metadata[MARKER]
     if (!isRecord(marker)) return
     const hold = state.holds.get(sessionID)
@@ -741,6 +799,36 @@ function isAbort(error: unknown): boolean {
   return isRecord(error) && error.type === "aborted"
 }
 
+/** Only provider failures are in model-fallback's reactive coordination domain. */
+function isProviderFailure(error: unknown): boolean {
+  return isRecord(error) && typeof error.type === "string" && error.type.startsWith("provider.")
+}
+
+function switchedModel(info: SessionInfo | undefined, failedModel: ModelRef | undefined): boolean {
+  if (!failedModel) return false
+  const current = toRef(info?.model)
+  return Boolean(current && !sameRef(current, failedModel))
+}
+
+type ClaimState = "switching" | "declined"
+
+interface FallbackClaim {
+  readonly state: ClaimState
+  readonly at: number
+}
+
+/** Reads `metadata["model-fallback"].claim`; anything else is ignored. */
+function readClaim(metadata: unknown): FallbackClaim | undefined {
+  if (!isRecord(metadata)) return undefined
+  const fallback = metadata[MODEL_FALLBACK_KEY]
+  if (!isRecord(fallback)) return undefined
+  const claim = fallback.claim
+  if (!isRecord(claim)) return undefined
+  if (claim.state !== "switching" && claim.state !== "declined") return undefined
+  if (typeof claim.at !== "number" || !Number.isFinite(claim.at)) return undefined
+  return { state: claim.state, at: claim.at }
+}
+
 /**
  * Failures whose step leaves its partial or empty assistant message in the
  * session history. A continued step must not send that message back to the model.
@@ -771,12 +859,25 @@ function describe(error: unknown): string {
   return String(error)
 }
 
-type ReactionAbort = "superseded" | "started" | "ended" | "deleted" | "disposed"
+type ReactionAbort = "superseded" | "started" | "ended" | "deleted" | "disposed" | "takeover"
+
+/** One reactive failure held back by a fresh model-fallback `switching` claim. */
+interface Reaction {
+  readonly gate: ReactionGate
+  /** Model the failed step ran on, to recognise a fallback takeover. */
+  failedModel?: ModelRef
+  /** The fresh `switching` claim whose `at` bounds the hidden wait. */
+  claim?: FallbackClaim
+  /** A fresh `declined` claim arrived during the hidden wait. */
+  declined: boolean
+  /** A model switch arrived without a model; re-read the session on wake. */
+  checkModel?: boolean
+}
 
 /**
- * Cancellation/wake gate of one reactive failure that is waiting out the
- * model-fallback coordination window. `wait` resolves for a wake-up (model
- * selected), a cancellation (lifecycle event, deletion, dispose) or timeout.
+ * Cancellation/wake gate of one reactive failure that is waiting for
+ * model-fallback's claim. `wait` resolves for a wake-up (claim or model
+ * event), a cancellation (lifecycle event, deletion, dispose) or timeout.
  */
 class ReactionGate {
   cancelled = false

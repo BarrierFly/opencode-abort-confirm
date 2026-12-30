@@ -14,15 +14,11 @@ export const DEFAULT_LAST_ATTEMPT = 11
 export const FORM_POLL_MS = 1_000
 
 /**
- * How long a reactive failure waits for another plugin (model-fallback) to
- * switch the session's model before asking the user. The event stream does not
- * order plugins, so the fallback may start switching a little after the
- * failure event reaches this plugin.
+ * How long a claim published by model-fallback in the session metadata stays
+ * fresh. A fresh `switching` claim keeps this plugin from asking; once it
+ * expires the claim is treated as absent. Both plugins must agree on this TTL.
  */
-export const FALLBACK_WAIT_MS = 1_000
-
-/** How often the session is re-read during the fallback coordination window. */
-export const FALLBACK_WAIT_POLL_MS = 50
+export const CLAIM_TTL_MS = 30_000
 
 /** Longest error summary placed in the dialog. */
 export const ERROR_SUMMARY_MAX = 600

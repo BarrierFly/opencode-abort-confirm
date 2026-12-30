@@ -10,6 +10,12 @@ export const PLUGIN_ID = "abort-confirm"
 /** Metadata key that marks the plugin's own forms, triggers and signals. */
 export const MARKER = "abort-confirm"
 
+/**
+ * Session metadata key where model-fallback publishes its reactive handoff
+ * claim, `{ claim: { state: "switching" | "declined", at: number } }`.
+ */
+export const MODEL_FALLBACK_KEY = "model-fallback"
+
 /** Value of `form.metadata[MARKER].kind`. */
 export const FORM_KIND = "session-aborted"
 
