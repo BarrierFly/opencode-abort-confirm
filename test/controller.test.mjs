@@ -1,7 +1,7 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 
-import { createController } from "../src/controller.ts"
+import { createController, normalizeDirectory } from "../src/controller.ts"
 import { CLAIM_TTL_MS } from "../src/constants.ts"
 import { resolveConfig } from "../src/config.ts"
 import { MARKER, MODEL_FALLBACK_KEY, PHASE_AWAITING_MODEL, PHASE_PARKED, TRIGGER_TEXT } from "../src/shared.ts"
@@ -771,16 +771,27 @@ test("the same directory written differently is still this location", async (t) 
 
 test("Windows directory differences are ignored on Windows", async (t) => {
   if (process.platform !== "win32") return t.skip("Windows-only path comparison")
-  const h = harness(t)
+  const h = harness(t, { directory: "C:\\Dir\\" })
   h.controller.handleEvent({
     type: "session.execution.failed",
     data: { sessionID: "ses_main", error: ERROR },
-    location: { directory: "\\DIR\\" },
+    location: { directory: "c:/dir" },
   })
   const form = await h.until(() => h.pendingForm("ses_main"), "dialog")
   assert.equal(h.of("form.create").length, 1)
   await h.reply(form.id, { action: "stop" })
   await h.until(() => h.controller.pending().length === 0, "settled")
+})
+
+test("directory normalization folds drive, slash, trailing slash, UNC and extended-length forms", () => {
+  assert.equal(normalizeDirectory("C:\\Work\\"), normalizeDirectory("c:/work"))
+  assert.equal(normalizeDirectory("C:\\Work\\Project"), normalizeDirectory("C:/Work/Project"))
+  assert.equal(normalizeDirectory("C:\\Work\\"), normalizeDirectory("C:\\Work"))
+  assert.equal(normalizeDirectory("C:\\"), normalizeDirectory("c:"))
+  assert.equal(normalizeDirectory("\\\\server\\share\\"), normalizeDirectory("//server/share"))
+  assert.equal(normalizeDirectory("//?/C:\\x"), normalizeDirectory("\\\\?\\C:\\x\\"))
+  assert.equal(normalizeDirectory("C:\\"), "c:/")
+  assert.equal(normalizeDirectory("\\\\server\\share\\"), "//server/share")
 })
 
 test("a failure event without a location is ignored for a session of another directory", async (t) => {

@@ -812,18 +812,27 @@ function storesFailedResponse(error) {
     return isRecord(error) && (error.type === "output-limit" || error.type === "empty-response");
 }
 /**
- * Compares directories the way the platform does: Windows paths are
- * case-insensitive, accept either separator and may carry the extended-length
- * prefix; trailing separators do not matter anywhere.
+ * Compares directories the way the platform does: Windows paths (drive-letter
+ * or UNC) and all paths on Windows are compared case-insensitively, with
+ * backslashes folded to slashes and trailing separators removed. Kept in step
+ * with model-fallback's normalizer: a drive root such as `C:` and `C:\` both
+ * canonicalize to `C:/`, and UNC paths keep their `//host/share` form.
  */
-function normalizeDirectory(directory) {
-    let value = directory.replace(/\\/g, "/");
-    if (value.startsWith("//?/"))
-        value = value.slice(4);
-    value = value.replace(/\/+/g, "/");
-    while (value.length > 1 && value.endsWith("/"))
-        value = value.slice(0, -1);
-    return process.platform === "win32" ? value.toLowerCase() : value;
+export function normalizeDirectory(directory) {
+    let normalized = directory.trim().replace(/\\/g, "/");
+    const unc = normalized.startsWith("//");
+    normalized = normalized.replace(/\/{2,}/g, "/");
+    if (unc)
+        normalized = `/${normalized}`;
+    if (/^[a-zA-Z]:(?:\/+)?$/.test(normalized)) {
+        normalized = `${normalized.slice(0, 2)}/`;
+    }
+    else {
+        while (normalized.length > 1 && normalized.endsWith("/"))
+            normalized = normalized.slice(0, -1);
+    }
+    const windowsPath = process.platform === "win32" || /^[a-zA-Z]:/.test(normalized) || normalized.startsWith("//");
+    return windowsPath ? normalized.toLowerCase() : normalized;
 }
 function isRecord(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value);

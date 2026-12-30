@@ -69,3 +69,11 @@ export interface Controller {
     dispose(): Promise<void>;
 }
 export declare function createController(deps: Deps): Controller;
+/**
+ * Compares directories the way the platform does: Windows paths (drive-letter
+ * or UNC) and all paths on Windows are compared case-insensitively, with
+ * backslashes folded to slashes and trailing separators removed. Kept in step
+ * with model-fallback's normalizer: a drive root such as `C:` and `C:\` both
+ * canonicalize to `C:/`, and UNC paths keep their `//host/share` form.
+ */
+export declare function normalizeDirectory(directory: string): string;
