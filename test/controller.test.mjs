@@ -60,6 +60,8 @@ function harness(t, options = {}) {
     directory: "/dir",
     log: (message) => logs.push(message),
     pollMs: 5,
+    fallbackWaitMs: options.fallbackWaitMs ?? 20,
+    fallbackPollMs: options.fallbackPollMs ?? 5,
   })
   // A dialog left open keeps polling, as it does in production; stop it when the test ends.
   if (t) t.after(() => controller.dispose())
@@ -867,6 +869,179 @@ test("an open dialog is cancelled once when its session is interrupted", async (
 })
 
 // ---------------------------------------------------------------------------
+// Reactive fallback coordination
+// ---------------------------------------------------------------------------
+
+const NEXT_MODEL = { providerID: "test", id: "fallback" }
+
+test("a reactive failure whose session already switched models is left to fallback", async (t) => {
+  const h = harness(t, { fallbackWaitMs: 100 })
+  await h.event("session.step.started", { sessionID: "ses_main", model: MODEL })
+  h.sessions.ses_main.model = NEXT_MODEL
+  await h.event("session.execution.failed", { sessionID: "ses_main", error: ERROR })
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  assert.equal(h.of("form.create").length, 0)
+  assert.deepEqual(h.controller.pending(), [])
+  assert.equal(h.of("synthetic").length, 0)
+})
+
+test("a subagent failure taken over by fallback still sets its report aside", async (t) => {
+  const h = harness(t, { fallbackWaitMs: 100 })
+  h.sessions.ses_child.model = NEXT_MODEL
+  await h.event("session.step.started", { sessionID: "ses_child", model: MODEL })
+  await h.event("session.execution.failed", { sessionID: "ses_child", error: ERROR })
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  assert.equal(h.of("form.create").length, 0)
+  assert.deepEqual(h.controller.pending(), [])
+  assert.equal(h.of("synthetic").length, 0)
+  assert.equal(h.controller.state.deferred.has("ses_child"), true)
+  assert.equal(h.controller.state.decided.has("ses_child"), true)
+  const context = { sessionID: "ses_main", messages: [{ ...REPORT }] }
+  h.controller.handleContext(context)
+  assert.equal(context.messages[0].content, strings("en").placeholder)
+})
+
+test("a reactive failure waits for a fallback model switch during the coordination window", async (t) => {
+  const h = harness(t, { fallbackWaitMs: 200, fallbackPollMs: 5 })
+  await h.event("session.step.started", { sessionID: "ses_main", model: MODEL })
+  await h.event("session.execution.failed", { sessionID: "ses_main", error: ERROR })
+  await new Promise((resolve) => setTimeout(resolve, 15))
+  assert.equal(h.of("form.create").length, 0, "the dialog waits for the fallback switch")
+  // model-fallback switches the session asynchronously, possibly without an event
+  // we can rely on: the poll notices the new model.
+  h.sessions.ses_main.model = NEXT_MODEL
+  await new Promise((resolve) => setTimeout(resolve, 230))
+  assert.equal(h.of("form.create").length, 0)
+  assert.deepEqual(h.controller.pending(), [])
+})
+
+test("a model selected event during the wait lets the poll notice the switch immediately", async (t) => {
+  const h = harness(t, { fallbackWaitMs: 300, fallbackPollMs: 100 })
+  await h.event("session.step.started", { sessionID: "ses_main", model: MODEL })
+  await h.event("session.execution.failed", { sessionID: "ses_main", error: ERROR })
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  h.sessions.ses_main.model = NEXT_MODEL
+  await h.event("session.model.selected", { sessionID: "ses_main", model: NEXT_MODEL })
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  assert.equal(h.of("form.create").length, 0)
+  await new Promise((resolve) => setTimeout(resolve, 300))
+  assert.equal(h.of("form.create").length, 0)
+  assert.deepEqual(h.controller.pending(), [])
+})
+
+test("a reactive failure still asks after the window when the model stays put", async (t) => {
+  const h = harness(t, { fallbackWaitMs: 40, fallbackPollMs: 5 })
+  await h.event("session.step.started", { sessionID: "ses_main", model: MODEL })
+  await h.event("session.execution.failed", { sessionID: "ses_main", error: ERROR })
+  assert.equal(h.of("form.create").length, 0, "the dialog does not appear before the window ends")
+  const form = await h.until(() => h.pendingForm("ses_main"), "dialog after the window")
+  assert.equal(h.of("form.create").length, 1)
+  await h.reply(form.id, { action: "stop" })
+})
+
+test("a reactive failure whose session cannot be read still asks after the window", async (t) => {
+  const h = harness(t, { fallbackWaitMs: 30 })
+  h.session.get = async () => {
+    throw new Error("database locked")
+  }
+  await h.event("session.execution.failed", { sessionID: "ses_main", error: ERROR })
+  const form = await h.until(() => h.pendingForm("ses_main"), "dialog after the window")
+  assert.equal(h.of("form.create").length, 1)
+  assert.ok(h.logs.some((line) => line.includes("database locked")))
+  await h.reply(form.id, { action: "stop" })
+})
+
+test("the failed step's tracked model is cleared after a fallback takeover", async (t) => {
+  const h = harness(t, { fallbackWaitMs: 25 })
+  await h.event("session.step.started", { sessionID: "ses_main", model: MODEL })
+  h.sessions.ses_main.model = NEXT_MODEL
+  await h.event("session.execution.failed", { sessionID: "ses_main", error: ERROR })
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  assert.equal(h.of("form.create").length, 0)
+
+  // Without a new step.started the failure's model is the session's current
+  // model; a stale step model would wrongly suppress this dialog.
+  await h.event("session.execution.failed", { sessionID: "ses_main", error: ERROR })
+  const form = await h.until(() => h.pendingForm("ses_main"), "dialog")
+  assert.equal(h.of("form.create").length, 1)
+  await h.reply(form.id, { action: "stop" })
+})
+
+test("dispose during the coordination window cancels the pending dialog", async (t) => {
+  const h = harness(t, { fallbackWaitMs: 300 })
+  await h.event("session.step.started", { sessionID: "ses_main", model: MODEL })
+  await h.event("session.execution.failed", { sessionID: "ses_main", error: ERROR })
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  const start = Date.now()
+  await h.controller.dispose()
+  assert.ok(Date.now() - start < 100, "dispose does not wait out the window")
+  await new Promise((resolve) => setTimeout(resolve, 40))
+  assert.equal(h.of("form.create").length, 0)
+  assert.deepEqual(h.controller.pending(), [])
+})
+
+test("a session deleted during the coordination window is not asked about", async (t) => {
+  const h = harness(t, { fallbackWaitMs: 300 })
+  await h.event("session.step.started", { sessionID: "ses_main", model: MODEL })
+  await h.event("session.execution.failed", { sessionID: "ses_main", error: ERROR })
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  delete h.sessions.ses_main
+  await h.event("session.deleted", { sessionID: "ses_main" })
+  await new Promise((resolve) => setTimeout(resolve, 40))
+  assert.equal(h.of("form.create").length, 0)
+  assert.deepEqual(h.controller.pending(), [])
+})
+
+test("an execution started during the coordination window supersedes the failure", async (t) => {
+  const h = harness(t, { fallbackWaitMs: 300 })
+  await h.event("session.step.failed", { sessionID: "ses_child", assistantMessageID: "msg_a", error: ERROR })
+  await h.event("session.step.started", { sessionID: "ses_child", model: MODEL })
+  await h.event("session.execution.failed", { sessionID: "ses_child", error: ERROR })
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  await h.event("session.execution.started", { sessionID: "ses_child" })
+  await new Promise((resolve) => setTimeout(resolve, 40))
+  assert.equal(h.of("form.create").length, 0)
+  assert.deepEqual(h.controller.pending(), [])
+  assert.equal(h.controller.state.deferred.has("ses_child"), true, "the child report stays set aside")
+  assert.equal(h.controller.state.decided.has("ses_child"), true)
+})
+
+test("a success during the coordination window cancels the pending failure", async (t) => {
+  const h = harness(t, { fallbackWaitMs: 300 })
+  await h.event("session.step.failed", { sessionID: "ses_child", assistantMessageID: "msg_a", error: ERROR })
+  await h.event("session.execution.failed", { sessionID: "ses_child", error: ERROR })
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  await h.event("session.execution.succeeded", { sessionID: "ses_child" })
+  await new Promise((resolve) => setTimeout(resolve, 40))
+  assert.equal(h.of("form.create").length, 0)
+  assert.deepEqual(h.controller.pending(), [])
+  assert.equal(h.controller.state.deferred.has("ses_child"), false)
+})
+
+test("a second failure during the coordination window replaces the pending one", async (t) => {
+  const h = harness(t, { fallbackWaitMs: 50, fallbackPollMs: 5 })
+  await h.event("session.step.started", { sessionID: "ses_main", model: MODEL })
+  await h.event("session.execution.failed", { sessionID: "ses_main", error: ERROR })
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  await h.event("session.execution.failed", { sessionID: "ses_main", error: ERROR })
+  const form = await h.until(() => h.pendingForm("ses_main"), "dialog")
+  await new Promise((resolve) => setTimeout(resolve, 70))
+  assert.equal(h.of("form.create").length, 1, "one dialog, not one per failure")
+  await h.reply(form.id, { action: "stop" })
+})
+
+test("a failed step's retry hook still asks without waiting for fallback", async (t) => {
+  const h = harness(t, { fallbackWaitMs: 300 })
+  const event = retryEvent("ses_main")
+  const pending = h.controller.handleRetry(event)
+  const form = await h.until(() => h.pendingForm("ses_main"), "dialog")
+  assert.equal(h.of("form.create").length, 1)
+  await h.reply(form.id, { action: "continue" })
+  await pending
+  assert.deepEqual(event.decision, { retry: true, delay: 0 })
+})
+
+// ---------------------------------------------------------------------------
 // Context hook
 // ---------------------------------------------------------------------------
 
@@ -903,6 +1078,26 @@ test("the context hook leaves a context it does not need to touch", (t) => {
   const context = { sessionID: "ses_main", messages }
   h.controller.handleContext(context)
   assert.equal(context.messages, messages)
+})
+
+test("the context hook replaces a deferred report followed by a synthetic notice", (t) => {
+  const h = harness(t)
+  h.controller.state.deferred.add("ses_child")
+  const notice = {
+    id: "msg_n",
+    role: "user",
+    content: "model-fallback: switched session ses_main",
+    metadata: { "model-fallback": { notice: true } },
+  }
+  const context = {
+    sessionID: "ses_main",
+    messages: [{ id: "msg_u", role: "user", content: "prompt" }, { ...REPORT }, notice],
+  }
+  h.controller.handleContext(context)
+  assert.equal(context.messages.length, 3)
+  assert.equal(context.messages[0].content, "prompt")
+  assert.equal(context.messages[1].content, strings("en").placeholder)
+  assert.equal(context.messages[2], notice)
 })
 
 test("zh-CN strings reach the dialog", async (t) => {

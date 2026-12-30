@@ -57,19 +57,48 @@ export function applyContext(
   if (deferred.size > 0 && result.length > 0) {
     // Every report of a deferred child at the tail of the context is set aside,
     // so two subagents stopped without a return are both kept from the parent.
-    let end = result.length
-    while (end > 0) {
-      const childID = reportChildID(result[end - 1])
-      if (childID === undefined || !deferred.has(childID)) break
-      end--
+    // Plugin-injected triggers/notices at the tail are skipped while scanning:
+    // they carry no new user input, so a report before them still belongs to
+    // the same step. They stay in the output for their own hook to handle.
+    let index = result.length - 1
+    let rewritten: RequestMessage[] | undefined
+    while (index >= 0) {
+      const message = result[index]
+      const childID = reportChildID(message)
+      if (childID !== undefined && deferred.has(childID)) {
+        if (!rewritten) rewritten = result.slice()
+        rewritten[index] = { ...message, content: placeholder }
+        index--
+        continue
+      }
+      if (isSyntheticNotice(message)) {
+        index--
+        continue
+      }
+      break
     }
-    if (end !== result.length) {
-      const head = result.slice(0, end)
-      const tail = result.slice(end).map((message) => ({ ...message, content: placeholder }))
-      return [...head, ...tail]
-    }
+    if (rewritten) return rewritten
   }
   return result === messages ? undefined : result
+}
+
+/**
+ * Whether a message is a plugin-injected synthetic trigger/notice rather than
+ * new user input. Deliberately conservative: only explicit metadata markers
+ * (our own marker, another plugin's `{ trigger: true }` marker, or an explicit
+ * synthetic flag/type) qualify, so a real user message is never skipped.
+ */
+function isSyntheticNotice(message: RequestMessage): boolean {
+  if (isTrigger(message)) return true
+  if (message.role === "assistant") return false
+  if (message.type === "synthetic") return true
+  const metadata = message.metadata
+  if (!isRecord(metadata)) return false
+  if (metadata.synthetic === true || isRecord(metadata.synthetic)) return true
+  if (metadata.source === "synthetic") return true
+  if (metadata.trigger === true || metadata.notice === true) return true
+  if (isRecord(metadata[MARKER])) return true
+  return Object.values(metadata).some((value) => isRecord(value) && (value.trigger === true || value.notice === true))
 }
 
 function markerOf(message: RequestMessage): Record<string, unknown> | undefined {

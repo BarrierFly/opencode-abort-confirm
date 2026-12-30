@@ -94,6 +94,62 @@ test("a trigger in front of a deferred report is stripped before the tail is exa
   assert.equal(result[0].content, placeholder)
 })
 
+test("sets aside a deferred report followed by a synthetic notice", () => {
+  const notice = user("msg_n", "model-fallback: switched session ses_main from a/b to c/d", {
+    "model-fallback": { notice: true },
+  })
+  const messages = [user("msg_u", "prompt"), report("ses_child"), notice]
+  const result = applyContext(messages, new Set(["ses_child"]), placeholder)
+  assert.equal(result.length, 3)
+  assert.equal(result[0].content, "prompt")
+  assert.equal(result[1].content, placeholder)
+  assert.equal(result[1].metadata.childID, "ses_child")
+  assert.equal(result[2], messages[2], "the notice itself is left untouched")
+})
+
+test("sets aside deferred reports separated by tail plugin triggers and notices", () => {
+  const modelTrigger = user("msg_ft", "[model-fallback] resume", { "model-fallback": { trigger: true } })
+  const notice = user("msg_n", "fallback notice", { "model-fallback": { notice: true } })
+  const messages = [user("msg_u", "prompt"), report("ses_a"), modelTrigger, notice, report("ses_b")]
+  const result = applyContext(messages, new Set(["ses_a", "ses_b"]), placeholder)
+  assert.equal(result.length, 5)
+  assert.equal(result[1].content, placeholder)
+  assert.equal(result[4].content, placeholder)
+  assert.equal(result[2], modelTrigger)
+  assert.equal(result[3], notice)
+})
+
+test("recognises other explicit synthetic notice shapes at the tail", () => {
+  const flagged = user("msg_s", "synthetic notice", { synthetic: true })
+  const custom = user("msg_c", "plugin notice", { "other-plugin": { notice: true } })
+  for (const synthetic of [flagged, custom, { ...user("msg_t", "notice"), type: "synthetic" }]) {
+    const messages = [report("ses_child"), synthetic]
+    const result = applyContext(messages, new Set(["ses_child"]), placeholder)
+    assert.equal(result.length, 2)
+    assert.equal(result[0].content, placeholder)
+    assert.equal(result[1], synthetic)
+  }
+})
+
+test("does not skip an unmarked or real user message after a deferred report", () => {
+  // Even text that looks exactly like a plugin notice is a real user message without metadata.
+  const lookalike = user("msg_u", "model-fallback: switched session ses_main from a/b to c/d")
+  const unmarked = user("msg_v", "next prompt", { client: "tui" })
+  for (const message of [lookalike, unmarked]) {
+    const messages = [report("ses_child"), message]
+    assert.equal(applyContext(messages, new Set(["ses_child"]), placeholder), undefined)
+  }
+})
+
+test("does not skip messages before a trailing notice when a real user message follows the report", () => {
+  const messages = [
+    report("ses_child"),
+    user("msg_u", "new user input"),
+    user("msg_n", "fallback notice", { "model-fallback": { notice: true } }),
+  ]
+  assert.equal(applyContext(messages, new Set(["ses_child"]), placeholder), undefined)
+})
+
 test("handles an empty context", () => {
   assert.deepEqual(applyContext([], new Set(["ses_child"]), placeholder), undefined)
 })

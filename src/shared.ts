@@ -49,6 +49,7 @@ export const EVENT_TYPES = [
   "session.execution.succeeded",
   "session.execution.failed",
   "session.execution.interrupted",
+  "session.step.started",
   "session.step.failed",
   "session.step.ended",
   "session.model.selected",

@@ -32,4 +32,4 @@ export declare const PHASE_PARKED = "parked";
  */
 export declare const DECISION_CONTINUE = "continue";
 /** The events the server entry subscribes to. */
-export declare const EVENT_TYPES: readonly ["form.replied", "form.cancelled", "session.execution.started", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted", "session.step.failed", "session.step.ended", "session.model.selected", "session.metadata.updated", "session.inbox.enqueued", "session.deleted"];
+export declare const EVENT_TYPES: readonly ["form.replied", "form.cancelled", "session.execution.started", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted", "session.step.started", "session.step.failed", "session.step.ended", "session.model.selected", "session.metadata.updated", "session.inbox.enqueued", "session.deleted"];

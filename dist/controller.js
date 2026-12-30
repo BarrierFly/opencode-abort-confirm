@@ -18,9 +18,9 @@
  * Event handling never awaits a dialog: the event loop must keep serving
  * other sessions while one dialog is open.
  */
-import { FORM_POLL_MS } from "./constants.js";
+import { FALLBACK_WAIT_MS, FALLBACK_WAIT_POLL_MS, FORM_POLL_MS } from "./constants.js";
 import { buildFormFields, buildFormMetadata, parseAnswer } from "./form.js";
-import { toRef } from "./model.js";
+import { sameRef, toRef } from "./model.js";
 import { applyContext, isTrigger } from "./report.js";
 import { MARKER, PHASE_AWAITING_MODEL, PHASE_PARKED, TRIGGER_TEXT } from "./shared.js";
 import { createHold, createState } from "./state.js";
@@ -28,9 +28,15 @@ export function createController(deps) {
     const { config, strings: t, session } = deps;
     const log = deps.log;
     const pollMs = deps.pollMs ?? FORM_POLL_MS;
+    const fallbackWaitMs = Math.max(0, deps.fallbackWaitMs ?? FALLBACK_WAIT_MS);
+    const fallbackPollMs = Math.max(1, deps.fallbackPollMs ?? FALLBACK_WAIT_POLL_MS);
     const state = createState();
     const formWaiters = new Map();
     const timers = new Set();
+    /** The model of each session's current (or most recent) step, from `session.step.started`. */
+    const stepModels = new Map();
+    /** Reactive failures waiting out the model-fallback coordination window. */
+    const reactions = new Map();
     let disposed = false;
     // -----------------------------------------------------------------------
     // Helpers
@@ -102,6 +108,22 @@ export function createController(deps) {
     function show(sessionID) {
         state.deferred.delete(sessionID);
         state.decided.delete(sessionID);
+    }
+    /** Stops a reactive failure that is still waiting for fallback coordination. */
+    function cancelReaction(sessionID, reason) {
+        const gate = reactions.get(sessionID);
+        if (!gate)
+            return;
+        reactions.delete(sessionID);
+        gate.cancel(reason);
+    }
+    /** Re-checks the session's model now instead of waiting for the next poll. */
+    function wakeReaction(sessionID) {
+        reactions.get(sessionID)?.wake();
+    }
+    function forgetReaction(sessionID, gate) {
+        if (reactions.get(sessionID) === gate)
+            reactions.delete(sessionID);
     }
     /**
      * Admits a synthetic message that starts an execution; the `context` hook
@@ -303,22 +325,65 @@ export function createController(deps) {
                 return;
         }
     }
-    // -----------------------------------------------------------------------
-    // Reactive path: the execution already failed
-    // -----------------------------------------------------------------------
+    /**
+     * Waits a short coordination window for another plugin (model-fallback) to
+     * switch the session off the model its failed step ran on. The event stream
+     * has no plugin ordering, so the switch may arrive shortly after the failure
+     * event reaches this plugin. Returns `"takeover"` as soon as the session
+     * model differs from the failed model, `"cancelled"` when a lifecycle event
+     * superseded this failure, or `"timeout"` when the model stayed put (or
+     * could not be read) and the usual dialog should be shown.
+     */
+    async function waitForFallback(sessionID, failedModel, info, gate) {
+        const deadline = Date.now() + fallbackWaitMs;
+        let latest = info;
+        for (;;) {
+            if (disposed || gate.cancelled)
+                return "cancelled";
+            if (failedModel) {
+                const current = toRef(latest?.model);
+                if (current && !sameRef(current, failedModel))
+                    return "takeover";
+            }
+            const remaining = deadline - Date.now();
+            if (remaining <= 0)
+                return "timeout";
+            const step = await gate.wait(Math.min(fallbackPollMs, remaining));
+            if (step === "cancelled" || disposed)
+                return "cancelled";
+            const fresh = await getSession(sessionID, { quiet: true });
+            if (fresh)
+                latest = fresh;
+        }
+    }
     async function onExecutionFailed(sessionID, error) {
+        const stepModel = stepModels.get(sessionID);
+        stepModels.delete(sessionID);
         state.stripFailedResponse.delete(sessionID);
         if (state.released.has(sessionID)) {
             // The user stopped this session on purpose; its report is already handled.
             state.released.delete(sessionID);
             return;
         }
+        // A newer failure of the same session supersedes one still waiting.
+        cancelReaction(sessionID, "superseded");
         release(sessionID);
-        if (isRecord(error) && isAbort(error)) {
+        if (isAbort(error)) {
             show(sessionID);
             return;
         }
+        const gate = new ReactionGate();
+        reactions.set(sessionID, gate);
         const info = await getSession(sessionID);
+        const aborted = gate.reason;
+        if (disposed ||
+            aborted === "disposed" ||
+            aborted === "deleted" ||
+            aborted === "superseded" ||
+            aborted === "ended") {
+            forgetReaction(sessionID, gate);
+            return;
+        }
         // The report is on its way to the parent now; it stays set aside whatever the user decides, until the child's next execution ends.
         if (info?.parentID)
             setAside(sessionID, true);
@@ -326,8 +391,30 @@ export function createController(deps) {
             show(sessionID);
         if (info?.time?.archived) {
             show(sessionID);
+            forgetReaction(sessionID, gate);
             return;
         }
+        if (gate.cancelled) {
+            // A new step or execution already took over while the session was read.
+            forgetReaction(sessionID, gate);
+            return;
+        }
+        // If the session already switched off the failed step's model,
+        // model-fallback (or a manual switch) took over: ask nothing.
+        const failedModel = stepModel ?? toRef(info?.model);
+        if (failedModel) {
+            const current = toRef(info?.model);
+            if (current && !sameRef(current, failedModel)) {
+                forgetReaction(sessionID, gate);
+                return;
+            }
+        }
+        const waited = await waitForFallback(sessionID, failedModel, info, gate);
+        if (waited !== "timeout" || gate.cancelled || disposed) {
+            forgetReaction(sessionID, gate);
+            return;
+        }
+        forgetReaction(sessionID, gate);
         const model = toRef(info?.model);
         const hold = createHold(state, {
             sessionID,
@@ -427,6 +514,8 @@ export function createController(deps) {
                 // the new execution may be the prompt that released a parked subagent.
                 state.popped.delete(sessionID);
                 state.released.delete(sessionID);
+                stepModels.delete(sessionID);
+                cancelReaction(sessionID, "started");
                 release(sessionID);
                 return;
             case "session.execution.succeeded":
@@ -435,6 +524,8 @@ export function createController(deps) {
                 show(sessionID);
                 state.released.delete(sessionID);
                 state.stripFailedResponse.delete(sessionID);
+                stepModels.delete(sessionID);
+                cancelReaction(sessionID, "ended");
                 release(sessionID);
                 return;
             case "session.execution.interrupted":
@@ -443,12 +534,30 @@ export function createController(deps) {
                     show(sessionID);
                     state.released.delete(sessionID);
                     state.stripFailedResponse.delete(sessionID);
+                    stepModels.delete(sessionID);
+                    cancelReaction(sessionID, "ended");
                     release(sessionID);
                 }
                 return;
             case "session.execution.failed":
-                if (sessionID)
-                    void onExecutionFailed(sessionID, data.error);
+                if (sessionID) {
+                    void onExecutionFailed(sessionID, data.error).catch((error) => {
+                        log(`failed to handle the failure of session ${sessionID}: ${describe(error)}`);
+                    });
+                }
+                return;
+            case "session.step.started":
+                if (!sessionID)
+                    return;
+                {
+                    const model = toRef(data.model);
+                    if (model)
+                        stepModels.set(sessionID, model);
+                    else
+                        stepModels.delete(sessionID);
+                }
+                // A new step on this session supersedes any failure still waiting.
+                cancelReaction(sessionID, "started");
                 return;
             case "session.step.failed":
                 // The earliest word that a step is failing for good. Marking here, before
@@ -466,6 +575,8 @@ export function createController(deps) {
                     state.deferred.delete(sessionID);
                 return;
             case "session.model.selected":
+                if (sessionID)
+                    wakeReaction(sessionID);
                 if (hold && hold.phase === PHASE_AWAITING_MODEL)
                     hold.signals.push("model-selected");
                 return;
@@ -473,12 +584,16 @@ export function createController(deps) {
                 onMetadata(sessionID, data.metadata);
                 return;
             case "session.inbox.enqueued":
+                if (sessionID && isRecord(data.item) && data.item.type === "user")
+                    cancelReaction(sessionID, "started");
                 if (hold && isRecord(data.item) && data.item.type === "user")
                     hold.signals.push("prompt");
                 return;
             case "session.deleted":
                 if (!sessionID)
                     return;
+                cancelReaction(sessionID, "deleted");
+                stepModels.delete(sessionID);
                 release(sessionID, { cancel: false });
                 show(sessionID);
                 state.released.delete(sessionID);
@@ -555,6 +670,10 @@ export function createController(deps) {
         pending: () => [...state.holds.keys()],
         async dispose() {
             disposed = true;
+            for (const sessionID of [...reactions.keys()])
+                cancelReaction(sessionID, "disposed");
+            reactions.clear();
+            stepModels.clear();
             for (const timer of timers)
                 clearTimeout(timer);
             timers.clear();
@@ -604,4 +723,51 @@ function describe(error) {
     if (error instanceof Error)
         return error.message;
     return String(error);
+}
+/**
+ * Cancellation/wake gate of one reactive failure that is waiting out the
+ * model-fallback coordination window. `wait` resolves for a wake-up (model
+ * selected), a cancellation (lifecycle event, deletion, dispose) or timeout.
+ */
+class ReactionGate {
+    cancelled = false;
+    reason;
+    listeners = new Set();
+    cancel(reason) {
+        if (this.cancelled)
+            return;
+        this.cancelled = true;
+        this.reason = reason;
+        this.signal();
+    }
+    wake() {
+        if (!this.cancelled)
+            this.signal();
+    }
+    wait(ms) {
+        if (this.cancelled)
+            return Promise.resolve("cancelled");
+        if (ms <= 0)
+            return Promise.resolve("timeout");
+        return new Promise((resolve) => {
+            let timer;
+            let settled = false;
+            const finish = (result) => {
+                if (settled)
+                    return;
+                settled = true;
+                if (timer !== undefined)
+                    clearTimeout(timer);
+                this.listeners.delete(onSignal);
+                resolve(result);
+            };
+            const onSignal = () => finish(this.cancelled ? "cancelled" : "wake");
+            this.listeners.add(onSignal);
+            timer = setTimeout(() => finish("timeout"), ms);
+        });
+    }
+    signal() {
+        for (const listener of [...this.listeners])
+            listener();
+    }
 }

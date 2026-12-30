@@ -56,6 +56,10 @@ export interface Deps {
     readonly log: (message: string) => void;
     readonly now?: () => number;
     readonly pollMs?: number;
+    /** How long a reactive failure waits for a fallback model switch; exposed for tests. */
+    readonly fallbackWaitMs?: number;
+    /** Poll interval during the fallback coordination window; exposed for tests. */
+    readonly fallbackPollMs?: number;
 }
 export interface Controller {
     readonly state: State;
