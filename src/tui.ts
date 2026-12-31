@@ -8,19 +8,33 @@
  * (for example with /model); the server entry continues once the session's
  * model changes.
  *
+ * Every TUI that saw the form opens its own picker. As soon as one window
+ * handles it — or the session moves on for any other reason — the other
+ * pickers close themselves without deciding anything new.
+ *
  * The module imports nothing at runtime besides its own files: the TUI loads
  * it in-process and only requires a `{ id, setup }` default export.
  */
 
 import type { Context } from "@opencode/plugin/tui/context"
 
+import { CLAIM_TTL_MS } from "./constants.ts"
 import { resolveConfig } from "./config.ts"
 import { formatModelRef, sameRef, toRef } from "./model.ts"
-import { ACTION_CONTINUE_MODEL, DECISION_CONTINUE, FIELD_ACTION, MARKER, PLUGIN_ID } from "./shared.ts"
+import { ACTION_CONTINUE_MODEL, DECISION_CONTINUE, FIELD_ACTION, MARKER, MODEL_FALLBACK_KEY, PLUGIN_ID } from "./shared.ts"
 import { strings, type Strings } from "./strings.ts"
 import type { ModelRef } from "./types.ts"
 
 type Off = () => void
+
+/** One model picker opened by this TUI instance for a held session. */
+interface Picker {
+  readonly sessionID: string
+  /** Whether the select dialog has been shown. */
+  open: boolean
+  /** Set when another window or the session itself made this picker unnecessary. */
+  autoClosed: boolean
+}
 
 export default {
   id: PLUGIN_ID,
@@ -33,6 +47,26 @@ export default {
     // `form.replied` carries no metadata, so the plugin's forms are recognised
     // when they are created and remembered by id until they are replied to.
     const forms = new Map<string, string>()
+    const pickers = new Set<Picker>()
+
+    /** Closes every picker of this TUI instance for `sessionID` without deciding anything. */
+    function closePickers(sessionID: string): void {
+      let open = false
+      for (const picker of [...pickers]) {
+        if (picker.sessionID !== sessionID || picker.autoClosed) continue
+        picker.autoClosed = true
+        if (picker.open) open = true
+      }
+      // Only an already shown picker has a dialog to close; one still preparing
+      // notices the flag before it opens anything.
+      if (open) ctx.ui.dialog.clear()
+    }
+
+    const closeFor = (event: { data?: { sessionID?: string } }): void => {
+      const sessionID = event?.data?.sessionID
+      if (typeof sessionID === "string") closePickers(sessionID)
+    }
+
     const offs: Off[] = [
       ctx.data.on("form.created", (event) => {
         const form = event.data.form
@@ -45,11 +79,41 @@ export default {
         const sessionID = forms.get(id)
         forms.delete(id)
         if (!sessionID || !isRecord(answer) || answer[FIELD_ACTION] !== ACTION_CONTINUE_MODEL) return
-        void pickModel(ctx, sessionID, t, config.includeVariants)
+        void pickModel(ctx, sessionID, t, config.includeVariants, pickers)
       }),
       ctx.data.on("form.cancelled", (event) => forms.delete(event.data.id)),
+      // The held session is retrying, finished, stopped, deleted, or its model
+      // changed: a picker waiting for that session is no longer needed.
+      ctx.data.on("session.execution.started", closeFor),
+      ctx.data.on("session.execution.succeeded", closeFor),
+      ctx.data.on("session.execution.failed", closeFor),
+      ctx.data.on("session.execution.interrupted", closeFor),
+      ctx.data.on("session.step.started", closeFor),
+      ctx.data.on("session.retry.scheduled", closeFor),
+      ctx.data.on("session.deleted", closeFor),
+      ctx.data.on("session.model.selected", closeFor),
+      ctx.data.on("session.inbox.enqueued", (event) => {
+        const item = event.data.item
+        if (isRecord(item) && item.type === "user") closeFor(event)
+      }),
+      ctx.data.on("session.metadata.updated", (event) => {
+        const sessionID = event.data.sessionID
+        if (typeof sessionID !== "string") return
+        const metadata = event.data.metadata
+        if (!isRecord(metadata)) return
+        const marker: unknown = metadata[MARKER]
+        if (isRecord(marker) && typeof marker.decision === "string") {
+          // Another window handled its picker.
+          closePickers(sessionID)
+          return
+        }
+        if (switchingClaim(metadata)) closePickers(sessionID)
+      }),
     ]
     return () => {
+      for (const picker of pickers) picker.autoClosed = true
+      if ([...pickers].some((picker) => picker.open)) ctx.ui.dialog.clear()
+      pickers.clear()
       for (const off of offs) off()
     }
   },
@@ -73,7 +137,15 @@ function refreshForm(ctx: Context, sessionID: string): void {
 }
 
 /** Opens OpenCode's select dialog over the available models and switches the held session to the one picked. */
-async function pickModel(ctx: Context, sessionID: string, t: Strings, includeVariants: boolean): Promise<void> {
+async function pickModel(
+  ctx: Context,
+  sessionID: string,
+  t: Strings,
+  includeVariants: boolean,
+  pickers: Set<Picker>,
+): Promise<void> {
+  const picker: Picker = { sessionID, open: false, autoClosed: false }
+  pickers.add(picker)
   try {
     const location = ctx.location
     try {
@@ -82,6 +154,8 @@ async function pickModel(ctx: Context, sessionID: string, t: Strings, includeVar
     } catch {
       // The collections may already be populated; an empty list is shown otherwise.
     }
+    // The session moved on while the model list was loading.
+    if (picker.autoClosed) return
     const session = ctx.data.session.get(sessionID)
     const current = toRef(session?.model)
     const providers = new Map(
@@ -105,6 +179,7 @@ async function pickModel(ctx: Context, sessionID: string, t: Strings, includeVar
       })
       .sort((a, b) => a.category.localeCompare(b.category) || a.title.localeCompare(b.title))
 
+    picker.open = true
     const picked = await ctx.ui.dialog.select({
       title: t.pickerTitle,
       placeholder: t.pickerPlaceholder,
@@ -118,8 +193,11 @@ async function pickModel(ctx: Context, sessionID: string, t: Strings, includeVar
         )
       },
     })
+    pickers.delete(picker)
 
     if (picked === undefined) {
+      // Closed because another window handled it or the session moved on: do nothing.
+      if (picker.autoClosed) return
       // Dismissed: continue on the model the session already uses.
       ctx.ui.toast.show({ message: t.pickerCancelled, variant: "info", sessionID })
       await signal(ctx, sessionID)
@@ -139,7 +217,18 @@ async function pickModel(ctx: Context, sessionID: string, t: Strings, includeVar
     await signal(ctx, sessionID)
   } catch (error) {
     ctx.ui.toast.show({ message: describe(error), variant: "error", sessionID })
+  } finally {
+    pickers.delete(picker)
   }
+}
+
+/** Whether `metadata` carries a fresh `switching` claim from model-fallback. */
+function switchingClaim(metadata: Record<string, unknown>): boolean {
+  const fallback = metadata[MODEL_FALLBACK_KEY]
+  if (!isRecord(fallback)) return false
+  const claim = fallback.claim
+  if (!isRecord(claim) || claim.state !== "switching") return false
+  return typeof claim.at === "number" && Number.isFinite(claim.at) && Date.now() - claim.at <= CLAIM_TTL_MS
 }
 
 function entries(

@@ -15,6 +15,7 @@ const EXPECTED_EVENTS = [
   "session.execution.succeeded",
   "session.execution.failed",
   "session.execution.interrupted",
+  "session.retry.scheduled",
   "session.step.started",
   "session.step.failed",
   "session.step.ended",

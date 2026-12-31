@@ -36,6 +36,8 @@ export function createController(deps) {
     const stepModels = new Map();
     /** Reactive failures waiting for model-fallback's claim to resolve. */
     const reactions = new Map();
+    /** Retry hooks still reading their session before a dialog can be created. */
+    const pendingRetries = new Map();
     let disposed = false;
     // -----------------------------------------------------------------------
     // Helpers
@@ -76,12 +78,21 @@ export function createController(deps) {
             log(`could not close the dialog of session ${hold.sessionID}: ${describe(error)}`);
         }
     }
+    /** Stops a retry hook that is still reading its session from opening a dialog. */
+    function cancelPendingRetry(sessionID) {
+        const pending = pendingRetries.get(sessionID);
+        if (!pending)
+            return;
+        pending.cancelled = true;
+        pendingRetries.delete(sessionID);
+    }
     /**
-     * Unblocks a hold whose execution ended: nothing it decides from here on
-     * matters, so its dialog is closed and the waiting code returns. A deleted
-     * session has nothing left to close, so the dialog is forgotten instead.
+     * Unblocks a hold whose execution ended or moved on: nothing it decides from
+     * here on matters, so its dialog is closed and the waiting code returns. A
+     * deleted session has nothing left to close, so the dialog is forgotten instead.
      */
     function release(sessionID, options) {
+        cancelPendingRetry(sessionID);
         const hold = state.holds.get(sessionID);
         if (!hold)
             return;
@@ -267,7 +278,19 @@ export function createController(deps) {
         if (!givesUp && !lastAttempt)
             return;
         state.popped.add(sessionID);
-        const info = await getSession(sessionID);
+        const pending = { cancelled: false };
+        pendingRetries.set(sessionID, pending);
+        let info;
+        try {
+            info = await getSession(sessionID);
+        }
+        finally {
+            if (pendingRetries.get(sessionID) === pending)
+                pendingRetries.delete(sessionID);
+        }
+        // The session moved on while it was being read; leave OpenCode's decision alone.
+        if (pending.cancelled || disposed || state.holds.has(sessionID))
+            return;
         const model = toRef(event.model);
         const hold = createHold(state, {
             sessionID,
@@ -576,6 +599,14 @@ export function createController(deps) {
                     release(sessionID);
                 }
                 return;
+            case "session.retry.scheduled":
+                // OpenCode scheduled a retry for this session; any dialog about the
+                // failed step is no longer needed and decides nothing new.
+                if (sessionID) {
+                    cancelReaction(sessionID, "started");
+                    release(sessionID);
+                }
+                return;
             case "session.execution.failed":
                 if (sessionID) {
                     void onExecutionFailed(sessionID, data.error).catch((error) => {
@@ -593,8 +624,10 @@ export function createController(deps) {
                     else
                         stepModels.delete(sessionID);
                 }
-                // A new step on this session supersedes any failure still waiting.
+                // A new step on this session supersedes any failure still waiting and
+                // means a dialog about an earlier failure is no longer needed.
                 cancelReaction(sessionID, "started");
+                release(sessionID);
                 return;
             case "session.step.failed":
                 // The earliest word that a step is failing for good. Marking here, before
@@ -613,6 +646,7 @@ export function createController(deps) {
                 return;
             case "session.model.selected": {
                 if (sessionID) {
+                    cancelPendingRetry(sessionID);
                     const reaction = reactions.get(sessionID);
                     if (reaction) {
                         const selected = toRef(data.model);
@@ -627,14 +661,20 @@ export function createController(deps) {
                 }
                 if (hold && hold.phase === PHASE_AWAITING_MODEL)
                     hold.signals.push("model-selected");
+                // The model changed while the dialog was open (another window or a
+                // fallback plugin took over): close it without deciding anything new.
+                else if (hold && hold.phase === PHASE_ASKING && sessionID)
+                    release(sessionID);
                 return;
             }
             case "session.metadata.updated":
                 onMetadata(sessionID, data.metadata);
                 return;
             case "session.inbox.enqueued":
-                if (sessionID && isRecord(data.item) && data.item.type === "user")
+                if (sessionID && isRecord(data.item) && data.item.type === "user") {
                     cancelReaction(sessionID, "started");
+                    cancelPendingRetry(sessionID);
+                }
                 if (hold && isRecord(data.item) && data.item.type === "user")
                     hold.signals.push("prompt");
                 return;
@@ -670,7 +710,7 @@ export function createController(deps) {
                 reaction.gate.wake();
             }
             const hold = state.holds.get(sessionID);
-            if (hold && hold.phase === PHASE_ASKING)
+            if (hold && (hold.phase === PHASE_ASKING || hold.phase === PHASE_AWAITING_MODEL))
                 release(sessionID);
             return;
         }
@@ -756,6 +796,9 @@ export function createController(deps) {
             for (const sessionID of [...reactions.keys()])
                 cancelReaction(sessionID, "disposed");
             reactions.clear();
+            for (const pending of pendingRetries.values())
+                pending.cancelled = true;
+            pendingRetries.clear();
             stepModels.clear();
             for (const timer of timers)
                 clearTimeout(timer);

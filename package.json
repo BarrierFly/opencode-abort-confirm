@@ -1,6 +1,6 @@
 {
   "name": "opencode-abort-confirm",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Ask before an OpenCode 2 session aborts: continue as-is, continue on another model, or stop. A held or continued subagent does not wake its main agent; a stopped one reports as usual.",
   "type": "module",
   "main": "./dist/index.js",

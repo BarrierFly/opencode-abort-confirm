@@ -10,6 +10,8 @@ function harness(options = {}) {
   const handlers = new Map()
   const calls = []
   let pick
+  let pendingSelect
+  let holdSelect = false
   let failSwitch = false
   const sessions = {
     ses_child: { id: "ses_child", parentID: "ses_main", model: MODEL, metadata: { keep: 1 } },
@@ -77,7 +79,14 @@ function harness(options = {}) {
       dialog: {
         async select(dialogOptions) {
           calls.push(["select", dialogOptions])
+          if (holdSelect) return await new Promise((resolve) => (pendingSelect = resolve))
           return pick
+        },
+        clear() {
+          calls.push(["clear"])
+          const resolve = pendingSelect
+          pendingSelect = undefined
+          resolve?.(undefined)
         },
       },
       toast: {
@@ -98,6 +107,14 @@ function harness(options = {}) {
     },
     pick(value) {
       pick = value
+    },
+    holdSelect() {
+      holdSelect = true
+    },
+    resolveSelect(value) {
+      const resolve = pendingSelect
+      pendingSelect = undefined
+      resolve?.(value)
     },
     failSwitch() {
       failSwitch = true
@@ -291,4 +308,100 @@ test("zh-CN labels reach the picker", async () => {
   h.fire("form.replied", { id: "frm_1", sessionID: "ses_child", answer: { action: "continue-model" } })
   await settle()
   assert.equal(h.of("select")[0][1].title, "切换模型以继续")
+})
+
+test("another window's model choice closes this picker without deciding anything", async () => {
+  const h = harness()
+  await h.setup()
+  h.holdSelect()
+  h.fire("form.created", ours("frm_1"))
+  h.fire("form.replied", { id: "frm_1", sessionID: "ses_child", answer: { action: "continue-model" } })
+  await settle()
+  assert.equal(h.of("select").length, 1)
+  h.fire("session.model.selected", { sessionID: "ses_child", model: { providerID: "test", id: "n" } })
+  await settle()
+  assert.equal(h.of("clear").length, 1)
+  assert.equal(h.of("switchModel").length, 0)
+  assert.equal(h.of("update").length, 0)
+  assert.equal(h.of("toast").length, 0)
+})
+
+test("another window's picker decision closes this picker without deciding anything", async () => {
+  const h = harness()
+  await h.setup()
+  h.holdSelect()
+  h.fire("form.created", ours("frm_1"))
+  h.fire("form.replied", { id: "frm_1", sessionID: "ses_child", answer: { action: "continue-model" } })
+  await settle()
+  h.fire("session.metadata.updated", {
+    sessionID: "ses_child",
+    metadata: { [MARKER]: { decision: "continue" } },
+  })
+  await settle()
+  assert.equal(h.of("clear").length, 1)
+  assert.equal(h.of("switchModel").length, 0)
+  assert.equal(h.of("update").length, 0)
+  assert.equal(h.of("toast").length, 0)
+})
+
+test("the session moving on closes an open picker without deciding anything", async () => {
+  for (const [type, data] of [
+    ["session.retry.scheduled", { sessionID: "ses_child", attempt: 3, at: 1 }],
+    ["session.step.started", { sessionID: "ses_child", model: MODEL }],
+    ["session.execution.started", { sessionID: "ses_child" }],
+    ["session.execution.failed", { sessionID: "ses_child", error: { type: "provider.internal", message: "x" } }],
+    ["session.execution.interrupted", { sessionID: "ses_child", reason: "user" }],
+    ["session.execution.succeeded", { sessionID: "ses_child" }],
+    ["session.deleted", { sessionID: "ses_child" }],
+    ["session.inbox.enqueued", { sessionID: "ses_child", inboxID: "msg_1", item: { type: "user", payload: { text: "x" } } }],
+  ]) {
+    const h = harness()
+    await h.setup()
+    h.holdSelect()
+    h.fire("form.created", ours("frm_1"))
+    h.fire("form.replied", { id: "frm_1", sessionID: "ses_child", answer: { action: "continue-model" } })
+    await settle()
+    assert.equal(h.of("select").length, 1, type)
+    h.fire(type, data)
+    await settle()
+    assert.equal(h.of("clear").length, 1, type)
+    assert.equal(h.of("switchModel").length, 0, type)
+    assert.equal(h.of("update").length, 0, type)
+    assert.equal(h.of("toast").length, 0, type)
+  }
+})
+
+test("a picker whose session moved on while loading models never opens", async () => {
+  const h = harness()
+  let release
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
+  h.ctx.data.location.model.sync = async () => {
+    await gate
+  }
+  await h.setup()
+  h.fire("form.created", ours("frm_1"))
+  h.fire("form.replied", { id: "frm_1", sessionID: "ses_child", answer: { action: "continue-model" } })
+  await settle()
+  h.fire("session.execution.started", { sessionID: "ses_child" })
+  release()
+  await settle()
+  assert.equal(h.of("select").length, 0)
+  assert.equal(h.of("update").length, 0)
+  assert.equal(h.of("switchModel").length, 0)
+})
+
+test("a picker the user dismisses still continues on the current model", async () => {
+  const h = harness()
+  await h.setup()
+  h.holdSelect()
+  h.fire("form.created", ours("frm_1"))
+  h.fire("form.replied", { id: "frm_1", sessionID: "ses_child", answer: { action: "continue-model" } })
+  await settle()
+  h.resolveSelect(undefined)
+  await settle()
+  assert.equal(h.of("clear").length, 0)
+  assert.equal(h.of("update").length, 1)
+  assert.deepEqual(h.of("update")[0][1].metadata, { keep: 1, [MARKER]: { decision: "continue" } })
 })

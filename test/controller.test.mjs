@@ -903,6 +903,103 @@ test("an open dialog is cancelled once when its session is interrupted", async (
   assert.deepEqual(h.logs, [])
 })
 
+test("a scheduled retry closes an open dialog and leaves OpenCode's decision", async (t) => {
+  const h = harness(t)
+  const event = retryEvent("ses_main")
+  const pending = h.controller.handleRetry(event)
+  const form = await h.until(() => h.pendingForm("ses_main"), "dialog")
+  await h.event("session.retry.scheduled", { sessionID: "ses_main", attempt: 3, at: Date.now(), error: ERROR })
+  await pending
+  assert.deepEqual(event.decision, { retry: false })
+  assert.deepEqual(
+    h.of("form.cancel").map((call) => call[1]),
+    [form.id],
+  )
+  assert.deepEqual(h.controller.pending(), [])
+})
+
+test("a new step closes an open dialog and leaves OpenCode's decision", async (t) => {
+  const h = harness(t)
+  const event = retryEvent("ses_child")
+  const pending = h.controller.handleRetry(event)
+  const form = await h.until(() => h.pendingForm("ses_child"), "dialog")
+  await h.event("session.step.started", { sessionID: "ses_child", model: MODEL })
+  await pending
+  assert.deepEqual(event.decision, { retry: false })
+  assert.deepEqual(
+    h.of("form.cancel").map((call) => call[1]),
+    [form.id],
+  )
+  assert.equal(h.controller.state.deferred.has("ses_child"), false)
+  assert.deepEqual(h.controller.pending(), [])
+})
+
+test("a model switch while the dialog is open closes it without deciding anything", async (t) => {
+  const h = harness(t)
+  const event = retryEvent("ses_main")
+  const pending = h.controller.handleRetry(event)
+  const form = await h.until(() => h.pendingForm("ses_main"), "dialog")
+  await h.event("session.model.selected", { sessionID: "ses_main", model: { providerID: "x", id: "y" } })
+  await pending
+  assert.deepEqual(event.decision, { retry: false }, "the model switch is not taken as a continue")
+  assert.deepEqual(
+    h.of("form.cancel").map((call) => call[1]),
+    [form.id],
+  )
+  assert.equal(h.of("synthetic").length, 0)
+  assert.deepEqual(h.controller.pending(), [])
+})
+
+test("a model switch closes an open reactive dialog without resuming", async (t) => {
+  const h = harness(t)
+  await h.event("session.execution.failed", { sessionID: "ses_child", error: ERROR })
+  const form = await h.until(() => h.pendingForm("ses_child"), "dialog")
+  await h.event("session.model.selected", { sessionID: "ses_child", model: { providerID: "x", id: "y" } })
+  await h.until(() => h.controller.pending().length === 0, "form closed")
+  assert.ok(h.of("form.cancel").some((call) => call[1] === form.id))
+  assert.equal(h.of("synthetic").length, 0)
+  assert.equal(h.controller.state.deferred.has("ses_child"), true, "the report stays set aside")
+})
+
+test("a switching claim during awaiting-model closes the hold without resuming", async (t) => {
+  const h = harness(t)
+  await h.event("session.execution.failed", { sessionID: "ses_child", error: ERROR })
+  const form = await h.until(() => h.pendingForm("ses_child"), "dialog")
+  await h.reply(form.id, { action: "continue-model" })
+  await h.until(() => h.controller.state.holds.get("ses_child")?.phase === PHASE_AWAITING_MODEL, "awaiting model")
+  const metadata = switching()
+  h.sessions.ses_child.metadata = metadata
+  await h.event("session.metadata.updated", { sessionID: "ses_child", metadata })
+  await h.until(() => h.controller.pending().length === 0, "hold closed")
+  assert.equal(h.of("synthetic").length, 0, "a fallback takeover must not be answered with a second resume")
+  assert.equal(h.controller.state.deferred.has("ses_child"), true, "the child report stays set aside")
+  h.sessions.ses_child.model = NEXT_MODEL
+  await h.event("session.model.selected", { sessionID: "ses_child", model: NEXT_MODEL })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(h.of("synthetic").length, 0)
+})
+
+test("a retry hook whose session moved on while being read opens no dialog", async (t) => {
+  const h = harness(t)
+  let release
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
+  const original = h.session.get
+  h.session.get = async (input) => {
+    await gate
+    return original(input)
+  }
+  const event = retryEvent("ses_main")
+  const pending = h.controller.handleRetry(event)
+  await h.event("session.execution.interrupted", { sessionID: "ses_main", reason: "user" })
+  release()
+  await pending
+  assert.equal(h.of("form.create").length, 0)
+  assert.deepEqual(event.decision, { retry: false })
+  assert.deepEqual(h.controller.pending(), [])
+})
+
 // ---------------------------------------------------------------------------
 // Reactive fallback claim coordination
 // ---------------------------------------------------------------------------

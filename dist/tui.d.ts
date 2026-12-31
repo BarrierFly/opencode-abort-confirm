@@ -8,6 +8,10 @@
  * (for example with /model); the server entry continues once the session's
  * model changes.
  *
+ * Every TUI that saw the form opens its own picker. As soon as one window
+ * handles it — or the session moves on for any other reason — the other
+ * pickers close themselves without deciding anything new.
+ *
  * The module imports nothing at runtime besides its own files: the TUI loads
  * it in-process and only requires a `{ id, setup }` default export.
  */
