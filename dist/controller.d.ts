@@ -7,16 +7,25 @@
  * 1. The session `retry` hook. It runs inside the failing step before the
  *    execution ends. Holding there keeps the session busy, so a subagent
  *    reports nothing to its parent until the user decides. The hook asks
- *    when OpenCode gives up (`decision.retry === false`) or on the last
- *    attempt its retry policy still schedules.
+ *    only when OpenCode gives up (`decision.retry === false`), never while
+ *    OpenCode or an earlier plugin still schedules a retry.
  * 2. `session.execution.failed`, for failures that never reach the hook
  *    (output-limit and empty-response exhaustion, compaction failures,
  *    certificate errors, a spent retry budget). The execution has ended by
  *    then; "continue" starts a new execution that reproduces the failed
  *    request, and a subagent's report is set aside in the parent's context.
+ *    A provider failure is first handed to model-fallback through the claim it
+ *    publishes in the session metadata. The claim is the only evidence of a
+ *    takeover: the session's model having changed is not one, since a manual
+ *    switch or a global fallback of another session moves models without
+ *    waking this session. So a hidden wait ends in a new execution (nothing
+ *    more to ask), or in the dialog when the claim is declined or expires.
  *
  * Event handling never awaits a dialog: the event loop must keep serving
- * other sessions while one dialog is open.
+ * other sessions while one dialog is open. It does await session reads, and
+ * the session can move on meanwhile; every write that follows such an await
+ * is checked against the session's lifecycle first, so a late handler never
+ * reinstates a set-aside that a newer execution has already ended.
  */
 import type { Config } from "./config.js";
 import type { Strings } from "./strings.js";

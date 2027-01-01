@@ -1,13 +1,6 @@
 /**
- * Values that describe OpenCode 2.6.x behaviour the plugin depends on.
+ * Shared limits and timing values used by the plugin.
  */
-/**
- * OpenCode 2.6.x's general retry policy retries a failed model call at most
- * ten times, so the `retry` hook sees attempt numbers 2 through 11. The call
- * with attempt 11 is the last one; a further failure ends the step without
- * consulting the hook again.
- */
-export declare const DEFAULT_LAST_ATTEMPT = 11;
 /** How often the plugin re-reads a form's state while waiting for a reply. */
 export declare const FORM_POLL_MS = 1000;
 /**

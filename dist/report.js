@@ -52,7 +52,7 @@ export function applyContext(messages, deferred, placeholder, options) {
             if (childID !== undefined && deferred.has(childID)) {
                 if (!rewritten)
                     rewritten = result.slice();
-                rewritten[index] = { ...message, content: placeholder };
+                rewritten[index] = { ...message, content: [{ type: "text", text: placeholder }] };
                 index--;
                 continue;
             }

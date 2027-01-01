@@ -275,6 +275,128 @@ test("a plugin form is synced into the TUI store when it is created", async () =
   assert.deepEqual(h.of("form.sync"), [["form.sync", "ses_main"]])
 })
 
+test("location-less replies refresh recognised forms for every answer, not just continue-model", async () => {
+  for (const answer of [{ action: "continue" }, { action: "stop" }, {}, null, undefined]) {
+    const h = harness()
+    await h.setup()
+    h.fire("form.created", ours("frm_1"))
+    await settle()
+    h.calls.length = 0
+    // The remembered session is authoritative; the event need not carry metadata or location.
+    h.fire("form.replied", { id: "frm_1", sessionID: "ses_other", answer })
+    await settle()
+    assert.deepEqual(h.of("form.invalidate"), [["form.invalidate", "ses_child"]])
+    assert.deepEqual(h.of("form.sync"), [["form.sync", "ses_child"]])
+    assert.equal(h.of("select").length, 0)
+    h.fire("form.replied", { id: "frm_1", answer: { action: "continue-model" } })
+    await settle()
+    assert.equal(h.of("form.sync").length, 1, "a settled form is forgotten")
+    assert.equal(h.of("select").length, 0)
+  }
+})
+
+test("location-less cancellation refreshes the remembered session and forgets the form", async () => {
+  const h = harness()
+  await h.setup()
+  h.fire("form.created", ours("frm_1"))
+  await settle()
+  h.calls.length = 0
+  h.fire("form.cancelled", { id: "frm_1" })
+  h.fire("form.cancelled", { id: "frm_1" })
+  h.fire("form.replied", { id: "frm_1", answer: { action: "continue-model" } })
+  await settle()
+  assert.deepEqual(h.of("form.invalidate"), [["form.invalidate", "ses_child"]])
+  assert.deepEqual(h.of("form.sync"), [["form.sync", "ses_child"]])
+  assert.equal(h.of("select").length, 0)
+})
+
+test("unknown, unrelated and global form settlements do not refresh session forms", async () => {
+  const h = harness()
+  await h.setup()
+  for (const type of ["form.replied", "form.cancelled"]) {
+    h.fire("form.created", ours("frm_global", "global"))
+    h.fire("form.created", { form: { id: "frm_other", sessionID: "ses_child", metadata: {} } })
+    for (const id of ["frm_unknown", "frm_other", "frm_global"]) {
+      h.fire(type, { id, sessionID: "ses_child", answer: { action: "stop" } })
+    }
+  }
+  await settle()
+  assert.equal(h.of("form.invalidate").length, 0)
+  assert.equal(h.of("form.sync").length, 0)
+})
+
+test("settlement sync reconciles the pending store without dropping unrelated forms", async () => {
+  for (const type of ["form.replied", "form.cancelled"]) {
+    const h = harness()
+    const server = new Map([["frm_1", ours("frm_1").form], ["frm_other", { id: "frm_other" }]])
+    let pending = []
+    h.ctx.data.session.form.sync = async () => {
+      pending = [...server.values()]
+    }
+    await h.setup()
+    h.fire("form.created", ours("frm_1"))
+    await settle()
+    assert.deepEqual(pending.map((form) => form.id), ["frm_1", "frm_other"])
+    server.delete("frm_1")
+    h.fire(type, { id: "frm_1", sessionID: "ses_child", answer: { action: "stop" } })
+    await settle()
+    assert.deepEqual(pending.map((form) => form.id), ["frm_other"], type)
+  }
+})
+
+test("settlements recognise plugin forms loaded by store sync without a created event", async () => {
+  for (const type of ["form.replied", "form.cancelled"]) {
+    const h = harness()
+    let pending = [ours("frm_preexisting").form, { id: "frm_other", metadata: {} }]
+    h.ctx.data.session.form.list = (id) => id === "ses_child" ? pending : []
+    h.ctx.data.session.form.sync = async () => {
+      pending = pending.filter((form) => form.id !== "frm_preexisting")
+    }
+    await h.setup()
+    // A session opened after setup can sync a form whose creation event was missed.
+    h.fire(type, { id: "frm_other", sessionID: "ses_child", answer: { action: "stop" } })
+    h.fire(type, { id: "frm_preexisting", sessionID: "ses_other", answer: { action: "stop" } })
+    assert.equal(h.of("form.invalidate").length, 0)
+    h.fire(type, { id: "frm_preexisting", sessionID: "ses_child", answer: { action: "stop" } })
+    await settle()
+    assert.deepEqual(h.of("form.invalidate"), [["form.invalidate", "ses_child"]])
+    assert.deepEqual(pending.map((form) => form.id), ["frm_other"], type)
+    assert.equal(h.of("select").length, 0)
+  }
+})
+
+test("a preexisting plugin form can still open the continue-model picker", async () => {
+  const h = harness()
+  h.ctx.data.session.form.list = () => [ours("frm_preexisting").form]
+  await h.setup()
+  h.pick("test/n")
+  h.fire("form.replied", { id: "frm_preexisting", sessionID: "ses_child", answer: { action: "continue-model" } })
+  await settle()
+  assert.deepEqual(h.of("form.invalidate"), [["form.invalidate", "ses_child"]])
+  assert.equal(h.of("switchModel").length, 1)
+})
+
+test("a failed settlement refresh does not block continue-model or later refreshes", async () => {
+  const h = harness()
+  await h.setup()
+  h.fire("form.created", ours("frm_1"))
+  await settle()
+  h.ctx.data.session.form.sync = () => {
+    throw new Error("offline")
+  }
+  h.pick("test/n")
+  h.fire("form.replied", { id: "frm_1", answer: { action: "continue-model" } })
+  await settle()
+  assert.equal(h.of("switchModel").length, 1)
+  h.ctx.data.session.form.sync = async (id) => h.calls.push(["form.sync", id])
+  h.fire("form.created", ours("frm_2"))
+  await settle()
+  h.calls.length = 0
+  h.fire("form.cancelled", { id: "frm_2" })
+  await settle()
+  assert.deepEqual(h.of("form.sync"), [["form.sync", "ses_child"]])
+})
+
 test("a form synced into the TUI store is recognised when it is replied to", async () => {
   const h = harness()
   h.ctx.data.session.form.sync = async (id) => {

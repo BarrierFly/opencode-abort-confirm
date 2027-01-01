@@ -6,7 +6,8 @@ import { MARKER, TRIGGER_TEXT } from "../src/shared.ts"
 import { strings } from "../src/strings.ts"
 
 const placeholder = strings("en").placeholder
-const user = (id, content, metadata) => ({ id, role: "user", content, metadata })
+const text = (value) => [{ type: "text", text: value }]
+const user = (id, content, metadata) => ({ id, role: "user", content: text(content), metadata })
 const report = (childID, state = "error") =>
   user(`msg_${childID}`, `<background-result kind="subagent" sessionID="${childID}" state="${state}">failed</background-result>`, {
     source: "subagent",
@@ -44,12 +45,17 @@ test("strips triggers so the model sees the request that failed", () => {
 })
 
 test("sets aside the report of a deferred child for the step it triggers", () => {
-  const messages = [user("msg_u", "prompt"), { id: "msg_a", role: "assistant", content: "waiting" }, report("ses_child")]
+  const messages = [user("msg_u", "prompt"), { id: "msg_a", role: "assistant", content: text("waiting") }, report("ses_child")]
+  const before = structuredClone(messages)
   const result = applyContext(messages, new Set(["ses_child"]), placeholder)
   assert.equal(result.length, 3)
-  assert.equal(result[2].content, placeholder)
+  assert.deepEqual(result[2].content, text(placeholder))
   assert.equal(result[2].metadata.childID, "ses_child")
-  assert.equal(messages[2].content.includes("background-result"), true)
+  assert.deepEqual(result.map((message) => message.content.map((part) => part.text)), [["prompt"], ["waiting"], [placeholder]])
+  assert.deepEqual(messages, before, "rewriting must not mutate the stored report or its content parts")
+  assert.equal(result[0], messages[0])
+  assert.equal(result[1], messages[1])
+  assert.equal(result[2].metadata, messages[2].metadata)
 })
 
 test("shows the report of a child that was not deferred", () => {
@@ -66,9 +72,9 @@ test("sets aside the trailing run of deferred reports", () => {
   const messages = [report("ses_a"), report("ses_b"), report("ses_c")]
   const result = applyContext(messages, new Set(["ses_a", "ses_c"]), placeholder)
   // ses_b is not deferred and the parent will act on it, so what precedes it is shown too.
-  assert.ok(result[0].content.includes("background-result"))
-  assert.ok(result[1].content.includes("background-result"))
-  assert.equal(result[2].content, placeholder)
+  assert.ok(result[0].content[0].text.includes("background-result"))
+  assert.ok(result[1].content[0].text.includes("background-result"))
+  assert.deepEqual(result[2].content, text(placeholder))
   assert.equal(result.length, 3)
 })
 
@@ -76,22 +82,22 @@ test("sets aside two deferred reports that arrive together", () => {
   const messages = [user("msg_u", "prompt"), report("ses_a"), report("ses_b")]
   const result = applyContext(messages, new Set(["ses_a", "ses_b"]), placeholder)
   assert.equal(result.length, 3)
-  assert.equal(result[0].content, "prompt")
-  assert.equal(result[1].content, placeholder)
-  assert.equal(result[2].content, placeholder)
+  assert.deepEqual(result[0].content, text("prompt"))
+  assert.deepEqual(result[1].content, text(placeholder))
+  assert.deepEqual(result[2].content, text(placeholder))
 })
 
 test("sets aside a cancelled report of a deferred child as well", () => {
   const messages = [report("ses_child", "cancelled")]
   const result = applyContext(messages, new Set(["ses_child"]), placeholder)
-  assert.equal(result[0].content, placeholder)
+  assert.deepEqual(result[0].content, text(placeholder))
 })
 
 test("a trigger in front of a deferred report is stripped before the tail is examined", () => {
   const messages = [report("ses_child"), trigger("msg_t")]
   const result = applyContext(messages, new Set(["ses_child"]), placeholder)
   assert.equal(result.length, 1)
-  assert.equal(result[0].content, placeholder)
+  assert.deepEqual(result[0].content, text(placeholder))
 })
 
 test("sets aside a deferred report followed by a synthetic notice", () => {
@@ -101,8 +107,8 @@ test("sets aside a deferred report followed by a synthetic notice", () => {
   const messages = [user("msg_u", "prompt"), report("ses_child"), notice]
   const result = applyContext(messages, new Set(["ses_child"]), placeholder)
   assert.equal(result.length, 3)
-  assert.equal(result[0].content, "prompt")
-  assert.equal(result[1].content, placeholder)
+  assert.deepEqual(result[0].content, text("prompt"))
+  assert.deepEqual(result[1].content, text(placeholder))
   assert.equal(result[1].metadata.childID, "ses_child")
   assert.equal(result[2], messages[2], "the notice itself is left untouched")
 })
@@ -113,8 +119,8 @@ test("sets aside deferred reports separated by tail plugin triggers and notices"
   const messages = [user("msg_u", "prompt"), report("ses_a"), modelTrigger, notice, report("ses_b")]
   const result = applyContext(messages, new Set(["ses_a", "ses_b"]), placeholder)
   assert.equal(result.length, 5)
-  assert.equal(result[1].content, placeholder)
-  assert.equal(result[4].content, placeholder)
+  assert.deepEqual(result[1].content, text(placeholder))
+  assert.deepEqual(result[4].content, text(placeholder))
   assert.equal(result[2], modelTrigger)
   assert.equal(result[3], notice)
 })
@@ -127,7 +133,7 @@ test("recognises OpenCode's own synthetic shapes at the tail", () => {
     const messages = [report("ses_child"), synthetic]
     const result = applyContext(messages, new Set(["ses_child"]), placeholder)
     assert.equal(result.length, 2)
-    assert.equal(result[0].content, placeholder)
+    assert.deepEqual(result[0].content, text(placeholder))
     assert.equal(result[1], synthetic)
   }
 })
@@ -153,7 +159,7 @@ test("keeps skipping the abort-confirm marker and model-fallback trigger or noti
   for (const synthetic of cases) {
     const result = applyContext([report("ses_child"), synthetic], new Set(["ses_child"]), placeholder)
     assert.equal(result.length, 2)
-    assert.equal(result[0].content, placeholder)
+    assert.deepEqual(result[0].content, text(placeholder))
     assert.equal(result[1], synthetic)
   }
   const notNotice = user("msg_d", "model-fallback data", { "model-fallback": { notice: false } })
@@ -186,9 +192,9 @@ test("handles an empty context", () => {
 test("drops the failed step's trailing assistant message when resuming an output-limit failure", () => {
   const messages = [
     user("msg_u", "prompt"),
-    { id: "msg_a1", role: "assistant", content: "PART " },
+    { id: "msg_a1", role: "assistant", content: text("PART ") },
     user("msg_l1", "output limit"),
-    { id: "msg_a2", role: "assistant", content: "PART " },
+    { id: "msg_a2", role: "assistant", content: text("PART ") },
     trigger("msg_t"),
   ]
   const result = applyContext(messages, new Set(), placeholder, { stripFailedResponse: true })
@@ -201,7 +207,7 @@ test("drops the failed step's trailing assistant message when resuming an output
 test("keeps the trailing assistant message when the failure did not store a partial response", () => {
   const messages = [
     user("msg_u", "prompt"),
-    { id: "msg_a", role: "assistant", content: "done" },
+    { id: "msg_a", role: "assistant", content: text("done") },
     trigger("msg_t"),
   ]
   const result = applyContext(messages, new Set(), placeholder)
@@ -214,7 +220,7 @@ test("keeps the trailing assistant message when the failure did not store a part
 test("does not drop an assistant message without a resume trigger", () => {
   const messages = [
     user("msg_u", "prompt"),
-    { id: "msg_a", role: "assistant", content: "PART " },
+    { id: "msg_a", role: "assistant", content: text("PART ") },
   ]
   assert.equal(applyContext(messages, new Set(), placeholder, { stripFailedResponse: true }), undefined)
 })

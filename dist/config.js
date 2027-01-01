@@ -5,7 +5,6 @@
  * narrowed explicitly and malformed values are reported on stderr and replaced
  * with the default instead of crashing the plugin.
  */
-import { DEFAULT_LAST_ATTEMPT } from "./constants.js";
 export const LANGUAGES = ["en", "zh-CN"];
 export const DEFAULT_LANGUAGE = "en";
 export const DEFAULT_TIMEOUT_MS = 0;
@@ -36,14 +35,6 @@ export function resolveConfig(options) {
         else
             warnings.push(`timeoutMs must be a non-negative number; using ${DEFAULT_TIMEOUT_MS}`);
     }
-    let lastAttempt = DEFAULT_LAST_ATTEMPT;
-    if (input.lastAttempt !== undefined) {
-        const raw = input.lastAttempt;
-        if (typeof raw === "number" && Number.isInteger(raw) && raw >= 2 && raw <= 1000)
-            lastAttempt = raw;
-        else
-            warnings.push(`lastAttempt must be an integer between 2 and 1000; using ${DEFAULT_LAST_ATTEMPT}`);
-    }
     let includeVariants = true;
     if (input.includeVariants !== undefined) {
         if (typeof input.includeVariants === "boolean")
@@ -52,7 +43,7 @@ export function resolveConfig(options) {
             warnings.push("includeVariants must be a boolean; using true");
     }
     return {
-        config: { enabled, language, timeoutMs, lastAttempt, includeVariants },
+        config: { enabled, language, timeoutMs, includeVariants },
         warnings,
     };
 }

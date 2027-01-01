@@ -20,13 +20,6 @@ export interface Config {
      * point of the plugin in interactive use. Set a value for unattended runs.
      */
     timeoutMs: number;
-    /**
-     * The retry-hook attempt number from which the plugin treats the step as
-     * "about to be given up" even though OpenCode still schedules one more
-     * attempt. 11 is the last hook call of OpenCode 2.6.x's general retry
-     * policy, which retries ten times.
-     */
-    lastAttempt: number;
     /** Whether the TUI model picker lists reasoning variants as separate entries. */
     includeVariants: boolean;
 }

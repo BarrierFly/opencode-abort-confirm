@@ -9,8 +9,8 @@ test("defaults cover interactive use", () => {
   assert.equal(config.enabled, true)
   assert.equal(config.language, "en")
   assert.equal(config.timeoutMs, 0)
-  assert.equal(config.lastAttempt, 11)
   assert.equal(config.includeVariants, true)
+  assert.deepEqual(Object.keys(config).sort(), ["enabled", "includeVariants", "language", "timeoutMs"])
 })
 
 test("accepts overrides", () => {
@@ -18,7 +18,6 @@ test("accepts overrides", () => {
     enabled: false,
     language: "zh-CN",
     timeoutMs: 90_000.7,
-    lastAttempt: 5,
     includeVariants: false,
   })
   assert.deepEqual(warnings, [])
@@ -26,7 +25,6 @@ test("accepts overrides", () => {
     enabled: false,
     language: "zh-CN",
     timeoutMs: 90_000,
-    lastAttempt: 5,
     includeVariants: false,
   })
 })
@@ -43,19 +41,16 @@ test("replaces malformed values with defaults and warns", () => {
     enabled: "yes",
     language: "fr",
     timeoutMs: -1,
-    lastAttempt: 1,
     includeVariants: 1,
   })
   assert.equal(config.enabled, true)
   assert.equal(config.language, "en")
   assert.equal(config.timeoutMs, 0)
-  assert.equal(config.lastAttempt, 11)
   assert.equal(config.includeVariants, true)
-  assert.equal(warnings.length, 5)
+  assert.equal(warnings.length, 4)
   assert.ok(warnings.some((warning) => warning.startsWith("enabled must be a boolean")))
   assert.ok(warnings.some((warning) => warning.startsWith("language must be one of")))
   assert.ok(warnings.some((warning) => warning.startsWith("timeoutMs must be a non-negative number")))
-  assert.ok(warnings.some((warning) => warning.startsWith("lastAttempt must be an integer")))
   assert.ok(warnings.some((warning) => warning.startsWith("includeVariants must be a boolean")))
 })
 

@@ -9,6 +9,7 @@ import { strings } from "../src/strings.ts"
 
 const ERROR = { type: "provider.internal", message: "boom", status: 500 }
 const MODEL = { providerID: "test", id: "m" }
+const text = (value) => [{ type: "text", text: value }]
 
 function harness(t, options = {}) {
   const calls = []
@@ -111,7 +112,7 @@ function retryEvent(sessionID, overrides = {}) {
 const REPORT = {
   id: "msg_report",
   role: "user",
-  content: '<background-result kind="subagent" sessionID="ses_child" state="error">boom</background-result>',
+  content: text('<background-result kind="subagent" sessionID="ses_child" state="error">boom</background-result>'),
   metadata: { source: "subagent", childID: "ses_child", agent: "general", state: "error" },
 }
 
@@ -119,12 +120,18 @@ const REPORT = {
 // Retry hook
 // ---------------------------------------------------------------------------
 
-test("leaves OpenCode to its retries while it still retries and the attempt is not the last", async (t) => {
+test("leaves every scheduled retry and its delay unchanged regardless of attempt number", async (t) => {
   const h = harness(t)
-  const event = retryEvent("ses_main", { attempt: 3, decision: { retry: true, delay: 2_000 } })
-  await h.controller.handleRetry(event)
+  for (const attempt of [2, 3, 10, 11, 12, 1_000, Number.MAX_SAFE_INTEGER]) {
+    const event = retryEvent("ses_main", { attempt, decision: { retry: true, delay: attempt * 2 } })
+    const before = structuredClone(event)
+    const decision = event.decision
+    await h.controller.handleRetry(event)
+    assert.equal(event.decision, decision, "the original retry decision is preserved")
+    assert.deepEqual(event, before)
+  }
+  assert.equal(h.calls.length, 0, "scheduled retries must not read sessions or create forms")
   assert.equal(h.of("form.create").length, 0)
-  assert.deepEqual(event.decision, { retry: true, delay: 2_000 })
   assert.deepEqual(h.controller.pending(), [])
 })
 
@@ -152,29 +159,31 @@ test("holds when OpenCode gives up and retries as-is on continue", async (t) => 
   assert.equal(h.controller.state.released.has("ses_main"), false)
 })
 
-test("holds on the last attempt OpenCode still schedules, once per execution", async (t) => {
+test("an absent or malformed decision never asks even at high attempt numbers", async (t) => {
   const h = harness(t)
-  const event = retryEvent("ses_main", { attempt: 11, decision: { retry: true, delay: 10_000 } })
-  const pending = h.controller.handleRetry(event)
-  const form = await h.until(() => h.pendingForm("ses_main"), "dialog")
-  await h.reply(form.id, { action: "continue" })
-  await pending
-  assert.deepEqual(event.decision, { retry: true, delay: 0 })
+  for (const decision of [undefined, null, {}, [], false, { retry: 0 }, { retry: "false" }]) {
+    const event = retryEvent("ses_main", { attempt: 1_000, decision })
+    const before = structuredClone(event)
+    await h.controller.handleRetry(event)
+    assert.deepEqual(event, before)
+  }
+  assert.deepEqual(h.calls, [])
+  assert.deepEqual(h.controller.pending(), [])
+})
 
-  // A later failure of the same execution has no last attempt left to hold on.
-  const again = retryEvent("ses_main", { attempt: 12, decision: { retry: true, delay: 30_000 } })
-  await h.controller.handleRetry(again)
-  assert.deepEqual(again.decision, { retry: true, delay: 30_000 })
-  assert.equal(h.of("form.create").length, 1)
-
-  // A new execution starts with a fresh allowance.
-  await h.event("session.execution.started", { sessionID: "ses_main" })
-  const third = retryEvent("ses_main", { attempt: 11, decision: { retry: true, delay: 10_000 } })
-  const pending3 = h.controller.handleRetry(third)
-  const form3 = await h.until(() => h.pendingForm("ses_main"), "dialog")
-  await h.reply(form3.id, { action: "continue" })
-  await pending3
-  assert.deepEqual(third.decision, { retry: true, delay: 0 })
+test("only a later decision not to retry asks after scheduled retries", async (t) => {
+  const h = harness(t)
+  for (const [index, attempt] of [11, 12].entries()) {
+    await h.controller.handleRetry(retryEvent("ses_main", { attempt, decision: { retry: true, delay: 10_000 } }))
+    assert.equal(h.of("form.create").length, index)
+    const event = retryEvent("ses_main", { attempt })
+    const pending = h.controller.handleRetry(event)
+    const form = await h.until(() => h.pendingForm("ses_main"), "dialog")
+    await h.reply(form.id, { action: "continue" })
+    await pending
+    assert.deepEqual(event.decision, { retry: true, delay: 0 })
+    assert.deepEqual(h.controller.pending(), [])
+  }
   assert.equal(h.of("form.create").length, 2)
 })
 
@@ -215,7 +224,7 @@ test("a subagent that stops reports as usual", async (t) => {
   const report = {
     id: "msg_report",
     role: "user",
-    content: '<background-result kind="subagent" sessionID="ses_child" state="error">boom</background-result>',
+    content: text('<background-result kind="subagent" sessionID="ses_child" state="error">boom</background-result>'),
     metadata: { source: "subagent", childID: "ses_child", agent: "general", state: "error" },
   }
   const context = { sessionID: "ses_main", messages: [{ id: "msg_u", role: "user", content: "work" }, report] }
@@ -269,15 +278,16 @@ test("a prompt for a parked main agent releases it without a deferral", async (t
 
 test("an interruption while parked releases the hold and leaves OpenCode's decision", async (t) => {
   const h = harness(t)
-  const event = retryEvent("ses_child", { decision: { retry: true, delay: 9_000 } })
-  event.attempt = 11
+  const event = retryEvent("ses_child")
+  const decision = event.decision
   const pending = h.controller.handleRetry(event)
   const form = await h.until(() => h.pendingForm("ses_child"), "dialog")
   await h.dismiss(form.id)
   await h.until(() => h.controller.state.holds.get("ses_child")?.phase === PHASE_PARKED, "parked")
   await h.event("session.execution.interrupted", { sessionID: "ses_child", reason: "user" })
   await pending
-  assert.deepEqual(event.decision, { retry: true, delay: 9_000 })
+  assert.equal(event.decision, decision)
+  assert.deepEqual(event.decision, { retry: false })
   assert.equal(h.controller.state.deferred.has("ses_child"), false)
   assert.deepEqual(h.controller.pending(), [])
 })
@@ -587,7 +597,7 @@ test("continuing a subagent after a bypassed failure leaves the parent alone", a
   assert.equal(h.controller.state.deferred.has("ses_child"), true)
   const context = { sessionID: "ses_main", messages: [{ ...REPORT }] }
   h.controller.handleContext(context)
-  assert.equal(context.messages[0].content, strings("en").placeholder)
+  assert.deepEqual(context.messages[0].content, text(strings("en").placeholder))
 })
 
 test("a dismissed reactive dialog leaves the report set aside", async (t) => {
@@ -716,13 +726,13 @@ test("a parked subagent that is messaged keeps its failure report set aside", as
       {
         id: "msg_r",
         role: "user",
-        content: '<background-result kind="subagent" sessionID="ses_child" state="error">boom</background-result>',
+        content: text('<background-result kind="subagent" sessionID="ses_child" state="error">boom</background-result>'),
         metadata: { source: "subagent", childID: "ses_child", agent: "general", state: "error" },
       },
     ],
   }
   h.controller.handleContext(context)
-  assert.equal(context.messages[0].content, strings("en").placeholder)
+  assert.deepEqual(context.messages[0].content, text(strings("en").placeholder))
 })
 
 test("a released hold does not cancel a dialog that is already settled", async (t) => {
@@ -883,7 +893,7 @@ test("a deleted session is forgotten", async (t) => {
   await h.event("session.deleted", { sessionID: "ses_child" })
   await pending
   assert.deepEqual(event.decision, { retry: false })
-  assert.equal(h.controller.state.popped.has("ses_child"), false)
+  assert.deepEqual(h.controller.pending(), [])
   assert.equal(h.of("form.cancel").length, 0, "nothing is left to cancel for a deleted session")
   assert.deepEqual(h.logs, [])
 })
@@ -934,49 +944,68 @@ test("a new step closes an open dialog and leaves OpenCode's decision", async (t
   assert.deepEqual(h.controller.pending(), [])
 })
 
-test("a model switch while the dialog is open closes it without deciding anything", async (t) => {
+test("a model switch while the dialog is open leaves it to the user", async (t) => {
   const h = harness(t)
   const event = retryEvent("ses_main")
   const pending = h.controller.handleRetry(event)
   const form = await h.until(() => h.pendingForm("ses_main"), "dialog")
+  // A switch alone resumes nothing: it must not be taken as a takeover.
   await h.event("session.model.selected", { sessionID: "ses_main", model: { providerID: "x", id: "y" } })
+  let settled = false
+  void pending.then(() => {
+    settled = true
+  })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(settled, false, "the step stays held")
+  assert.equal(h.of("form.cancel").length, 0)
+
+  // The user continues; OpenCode re-runs the step on the session's current model.
+  await h.reply(form.id, { action: "continue" })
   await pending
-  assert.deepEqual(event.decision, { retry: false }, "the model switch is not taken as a continue")
-  assert.deepEqual(
-    h.of("form.cancel").map((call) => call[1]),
-    [form.id],
-  )
+  assert.deepEqual(event.decision, { retry: true, delay: 0 })
   assert.equal(h.of("synthetic").length, 0)
   assert.deepEqual(h.controller.pending(), [])
 })
 
-test("a model switch closes an open reactive dialog without resuming", async (t) => {
+test("a model switch leaves an open reactive dialog to the user", async (t) => {
   const h = harness(t)
   await h.event("session.execution.failed", { sessionID: "ses_child", error: ERROR })
   const form = await h.until(() => h.pendingForm("ses_child"), "dialog")
+  // The model moved, but no claim says the child will be resumed. Closing the
+  // dialog here would leave the parent with a hidden report and nobody acting.
   await h.event("session.model.selected", { sessionID: "ses_child", model: { providerID: "x", id: "y" } })
-  await h.until(() => h.controller.pending().length === 0, "form closed")
-  assert.ok(h.of("form.cancel").some((call) => call[1] === form.id))
-  assert.equal(h.of("synthetic").length, 0)
-  assert.equal(h.controller.state.deferred.has("ses_child"), true, "the report stays set aside")
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(h.controller.pending().length, 1, "the dialog stays open")
+  assert.equal(h.of("form.cancel").length, 0)
+  assert.equal(h.controller.state.deferred.has("ses_child"), true, "the report stays set aside meanwhile")
+
+  // The user continues; the child is resumed on its current model.
+  await h.reply(form.id, { action: "continue" })
+  await h.until(() => h.of("synthetic").length === 1, "resume")
+  assert.equal(h.of("synthetic")[0][1], "ses_child")
 })
 
-test("a switching claim during awaiting-model closes the hold without resuming", async (t) => {
+test("a switching claim during awaiting-model closes the hold, and a new execution ends the matter", async (t) => {
   const h = harness(t)
   await h.event("session.execution.failed", { sessionID: "ses_child", error: ERROR })
   const form = await h.until(() => h.pendingForm("ses_child"), "dialog")
   await h.reply(form.id, { action: "continue-model" })
   await h.until(() => h.controller.state.holds.get("ses_child")?.phase === PHASE_AWAITING_MODEL, "awaiting model")
-  const metadata = switching()
+  const metadata = switching(Date.now() - CLAIM_TTL_MS + 150)
   h.sessions.ses_child.metadata = metadata
   await h.event("session.metadata.updated", { sessionID: "ses_child", metadata })
   await h.until(() => h.controller.pending().length === 0, "hold closed")
   assert.equal(h.of("synthetic").length, 0, "a fallback takeover must not be answered with a second resume")
   assert.equal(h.controller.state.deferred.has("ses_child"), true, "the child report stays set aside")
+  // The fallback switches the child and its resume starts: nothing more is asked,
+  // even once the short claim would have expired.
   h.sessions.ses_child.model = NEXT_MODEL
   await h.event("session.model.selected", { sessionID: "ses_child", model: NEXT_MODEL })
-  await new Promise((resolve) => setTimeout(resolve, 20))
+  await h.event("session.execution.started", { sessionID: "ses_child" })
+  await new Promise((resolve) => setTimeout(resolve, 200))
   assert.equal(h.of("synthetic").length, 0)
+  assert.equal(h.of("form.create").length, 1, "no second dialog once the child runs again")
+  assert.deepEqual(h.controller.pending(), [])
 })
 
 test("a retry hook whose session moved on while being read opens no dialog", async (t) => {
@@ -1014,31 +1043,119 @@ function declined(at = Date.now()) {
   return { [MODEL_FALLBACK_KEY]: { claim: { state: "declined", at } } }
 }
 
-test("a reactive failure whose session already switched models is left to fallback", async (t) => {
+test("a provider failure whose session already switched models still asks when no claim vouches for a takeover", async (t) => {
   const h = harness(t)
-  await h.event("session.step.started", { sessionID: "ses_main", model: MODEL })
+  // A manual /model, a reloaded fallback plugin, a failed claim write: the model
+  // moved, but nothing says the session will be resumed. The session's model
+  // is not evidence of a takeover; only a fresh switching claim is.
   h.sessions.ses_main.model = NEXT_MODEL
   await h.event("session.execution.failed", { sessionID: "ses_main", error: ERROR })
-  await new Promise((resolve) => setTimeout(resolve, 30))
-  assert.equal(h.of("form.create").length, 0)
-  assert.deepEqual(h.controller.pending(), [])
+  const form = await h.until(() => h.pendingForm("ses_main"), "dialog")
+  assert.equal(h.of("form.create").length, 1)
   assert.equal(h.of("synthetic").length, 0)
+  await h.reply(form.id, { action: "stop" })
 })
 
-test("a subagent failure taken over by fallback still sets its report aside", async (t) => {
+test("a subagent failure whose session switched models without a claim asks instead of vanishing", async (t) => {
   const h = harness(t)
   h.sessions.ses_child.model = NEXT_MODEL
-  await h.event("session.step.started", { sessionID: "ses_child", model: MODEL })
   await h.event("session.execution.failed", { sessionID: "ses_child", error: ERROR })
-  await new Promise((resolve) => setTimeout(resolve, 30))
-  assert.equal(h.of("form.create").length, 0)
-  assert.deepEqual(h.controller.pending(), [])
-  assert.equal(h.of("synthetic").length, 0)
+  const form = await h.until(() => h.pendingForm("ses_child"), "dialog")
+  // While the dialog is open the report stays set aside, as for any failure being asked about.
   assert.equal(h.controller.state.deferred.has("ses_child"), true)
   assert.equal(h.controller.state.decided.has("ses_child"), true)
   const context = { sessionID: "ses_main", messages: [{ ...REPORT }] }
   h.controller.handleContext(context)
-  assert.equal(context.messages[0].content, strings("en").placeholder)
+  assert.deepEqual(context.messages[0].content, text(strings("en").placeholder))
+
+  // Stop: the normal path. The report is shown again and the parent is woken to read it.
+  await h.reply(form.id, { action: "stop" })
+  await h.until(() => h.of("synthetic").length === 1, "parent wake")
+  assert.equal(h.of("synthetic")[0][1], "ses_main")
+  assert.equal(h.controller.state.deferred.has("ses_child"), false)
+  assert.equal(h.controller.state.decided.has("ses_child"), false)
+})
+
+test("a model switch while the session is being read does not cancel the dialog", async (t) => {
+  const h = harness(t)
+  let release
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
+  const original = h.session.get
+  h.session.get = async (input) => {
+    await gate
+    return original(input)
+  }
+  h.event("session.execution.failed", { sessionID: "ses_child", error: ERROR })
+  // The fallback's switch of another window lands during the read; no claim follows.
+  await h.event("session.model.selected", { sessionID: "ses_child", model: NEXT_MODEL })
+  release()
+  const form = await h.until(() => h.pendingForm("ses_child"), "dialog")
+  assert.equal(h.of("form.create").length, 1)
+  await h.reply(form.id, { action: "stop" })
+})
+
+// ---------------------------------------------------------------------------
+// A handler resumes after the session moved on while it awaited a read
+// ---------------------------------------------------------------------------
+
+/** Delays the first read of `sessionID`, letting events overtake the handler. */
+function slowRead(h, sessionID) {
+  let release
+  const gate = new Promise((resolve) => {
+    release = resolve
+  })
+  const original = h.session.get
+  let first = true
+  h.session.get = async (input) => {
+    if (first && input.sessionID === sessionID) {
+      first = false
+      await gate
+    }
+    return original(input)
+  }
+  return () => release()
+}
+
+test("a handler that resumes after a newer execution already ended does not set the report aside again", async (t) => {
+  const h = harness(t)
+  const release = slowRead(h, "ses_child")
+  h.event("session.execution.failed", { sessionID: "ses_child", error: ERROR })
+  // While the failing child is being read, a fallback resume of the child runs
+  // and succeeds: the success report is on its way to the parent.
+  await h.event("session.execution.started", { sessionID: "ses_child" })
+  await h.event("session.execution.succeeded", { sessionID: "ses_child" })
+  release()
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  // The late handler must not write the set-aside back behind the success
+  // report: no child event would ever come to uncover it.
+  assert.equal(h.controller.state.deferred.has("ses_child"), false)
+  assert.equal(h.controller.state.decided.has("ses_child"), false)
+  assert.equal(h.of("form.create").length, 0)
+  const success = { ...REPORT, content: text('<background-result kind="subagent" sessionID="ses_child" state="success">done</background-result>') }
+  const context = { sessionID: "ses_main", messages: [{ ...success }] }
+  const before = context.messages
+  h.controller.handleContext(context)
+  assert.equal(context.messages, before, "the parent reads the success report")
+  assert.deepEqual(h.controller.pending(), [])
+})
+
+test("a handler that resumes while a newer execution is still running keeps the report set aside", async (t) => {
+  const h = harness(t)
+  const release = slowRead(h, "ses_child")
+  h.event("session.execution.failed", { sessionID: "ses_child", error: ERROR })
+  // The child runs again but has not finished: the stale failure report stays hidden.
+  await h.event("session.execution.started", { sessionID: "ses_child" })
+  release()
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  assert.equal(h.controller.state.deferred.has("ses_child"), true)
+  assert.equal(h.controller.state.decided.has("ses_child"), true)
+  assert.equal(h.of("form.create").length, 0)
+
+  // The new execution's own end settles it.
+  await h.event("session.execution.succeeded", { sessionID: "ses_child" })
+  assert.equal(h.controller.state.deferred.has("ses_child"), false)
 })
 
 test("a provider failure with a fresh switching claim does not ask while the claim holds", async (t) => {
@@ -1068,7 +1185,7 @@ test("a subagent held by a switching claim keeps its report set aside and is sil
   assert.equal(h.controller.state.decided.has("ses_child"), true)
   const context = { sessionID: "ses_main", messages: [{ ...REPORT }] }
   h.controller.handleContext(context)
-  assert.equal(context.messages[0].content, strings("en").placeholder)
+  assert.deepEqual(context.messages[0].content, text(strings("en").placeholder))
 
   await h.event("session.execution.started", { sessionID: "ses_child" })
   await new Promise((resolve) => setTimeout(resolve, 30))
@@ -1128,18 +1245,39 @@ test("a declined claim arriving during the hidden wait opens the dialog", async 
   await h.reply(form.id, { action: "stop" })
 })
 
-test("a model selected event during the hidden wait silently cancels the fallback takeover", async (t) => {
+test("a model switch during the hidden wait does not end it; the claim's expiry does", async (t) => {
   const h = harness(t)
-  h.sessions.ses_main.metadata = switching()
-  await h.event("session.step.started", { sessionID: "ses_main", model: MODEL })
+  // The claim is about to expire, so the wait ends quickly if nothing resumes the session.
+  h.sessions.ses_main.metadata = switching(Date.now() - CLAIM_TTL_MS + 150)
   await h.event("session.execution.failed", { sessionID: "ses_main", error: ERROR })
   await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.equal(h.of("form.create").length, 0)
+  // The fallback's switch lands, but no execution follows: that is not a takeover.
   h.sessions.ses_main.model = NEXT_MODEL
   await h.event("session.model.selected", { sessionID: "ses_main", model: NEXT_MODEL })
-  await new Promise((resolve) => setTimeout(resolve, 30))
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  assert.equal(h.of("form.create").length, 0, "the switch alone neither asks nor cancels")
+  const form = await h.until(() => h.pendingForm("ses_main"), "dialog once the claim expires")
+  assert.equal(h.of("form.create").length, 1)
+  assert.equal(h.of("synthetic").length, 0)
+  await h.reply(form.id, { action: "stop" })
+})
+
+test("a refreshed switching claim during the hidden wait extends it", async (t) => {
+  const h = harness(t)
+  h.sessions.ses_main.metadata = switching(Date.now() - CLAIM_TTL_MS + 150)
+  await h.event("session.execution.failed", { sessionID: "ses_main", error: ERROR })
+  await new Promise((resolve) => setTimeout(resolve, 40))
+  // The fallback's switch lands and refreshes the claim before the resume is sent.
+  const metadata = switching()
+  h.sessions.ses_main.metadata = metadata
+  await h.event("session.metadata.updated", { sessionID: "ses_main", metadata })
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  assert.equal(h.of("form.create").length, 0, "the refreshed claim keeps the dialog hidden")
+  await h.event("session.execution.started", { sessionID: "ses_main" })
+  await new Promise((resolve) => setTimeout(resolve, 20))
   assert.equal(h.of("form.create").length, 0)
   assert.deepEqual(h.controller.pending(), [])
-  assert.equal(h.of("synthetic").length, 0)
 })
 
 test("a switching claim that expires while waiting opens the dialog", async (t) => {
@@ -1180,7 +1318,7 @@ test("claim freshness uses deps.now and the TTL boundary", async (t) => {
   await expired.reply(second.id, { action: "stop" })
 })
 
-test("a fresh switching claim closes an open dialog as abandoned without resuming", async (t) => {
+test("a fresh switching claim closes an open dialog, and a new execution ends the matter", async (t) => {
   const h = harness(t)
   h.sessions.ses_child.metadata = declined()
   await h.event("session.execution.failed", { sessionID: "ses_child", error: ERROR })
@@ -1192,6 +1330,91 @@ test("a fresh switching claim closes an open dialog as abandoned without resumin
   assert.ok(h.of("form.cancel").some((call) => call[1] === form.id), "the form is closed silently")
   assert.equal(h.of("synthetic").length, 0, "the abandoned failure does not admit a trigger")
   assert.equal(h.controller.state.deferred.has("ses_child"), true, "the report stays set aside")
+  // The fallback's resume arrives while the dialog is being closed: a real takeover.
+  await h.event("session.execution.started", { sessionID: "ses_child" })
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  assert.equal(h.of("form.create").length, 1, "no second dialog once the child runs again")
+  assert.deepEqual(h.controller.pending(), [])
+})
+
+test("a dialog closed by a switching claim opens again when no execution follows before the claim expires", async (t) => {
+  const h = harness(t)
+  h.sessions.ses_child.metadata = declined()
+  await h.event("session.execution.failed", { sessionID: "ses_child", error: ERROR })
+  const form = await h.until(() => h.pendingForm("ses_child"), "dialog")
+  // The claim closes the dialog, but the fallback's resume never arrives (for
+  // example `session.synthetic` failed). Closing must not be the end of it.
+  const metadata = switching(Date.now() - CLAIM_TTL_MS + 150)
+  h.sessions.ses_child.metadata = metadata
+  await h.event("session.metadata.updated", { sessionID: "ses_child", metadata })
+  await h.until(() => h.controller.pending().length === 0, "form closed")
+  assert.ok(h.of("form.cancel").some((call) => call[1] === form.id))
+  const again = await h.until(() => h.pendingForm("ses_child"), "dialog returns after the claim expires")
+  assert.notEqual(again.id, form.id)
+  assert.equal(h.of("synthetic").length, 0)
+  assert.equal(h.controller.state.deferred.has("ses_child"), true)
+  await h.reply(again.id, { action: "stop" })
+  await h.until(() => h.of("synthetic").length === 1, "parent wake")
+  assert.equal(h.of("synthetic")[0][1], "ses_main")
+  assert.equal(h.controller.state.deferred.has("ses_child"), false)
+})
+
+test("a dialog closed by a switching claim opens again when the fallback declines", async (t) => {
+  const h = harness(t)
+  h.sessions.ses_child.metadata = declined()
+  await h.event("session.execution.failed", { sessionID: "ses_child", error: ERROR })
+  const form = await h.until(() => h.pendingForm("ses_child"), "dialog")
+  // A late fallback: its switch is in flight, so the claim closes the dialog;
+  // the switch then fails and the claim turns declined.
+  const inflight = switching()
+  h.sessions.ses_child.metadata = inflight
+  await h.event("session.metadata.updated", { sessionID: "ses_child", metadata: inflight })
+  await h.until(() => h.controller.pending().length === 0, "form closed")
+  const refused = declined()
+  h.sessions.ses_child.metadata = refused
+  await h.event("session.metadata.updated", { sessionID: "ses_child", metadata: refused })
+  const again = await h.until(() => h.pendingForm("ses_child"), "dialog returns on decline")
+  assert.notEqual(again.id, form.id)
+  assert.equal(h.of("form.create").length, 2)
+  await h.reply(again.id, { action: "stop" })
+})
+
+test("a second failure during a claim-closed dialog supersedes it without stacking", async (t) => {
+  const h = harness(t)
+  h.sessions.ses_main.metadata = declined()
+  await h.event("session.execution.failed", { sessionID: "ses_main", error: ERROR })
+  const first = await h.until(() => h.pendingForm("ses_main"), "dialog")
+  // A late fallback's claim closes the dialog; its resume never arrives.
+  const inflight = switching(Date.now() - CLAIM_TTL_MS + 150)
+  h.sessions.ses_main.metadata = inflight
+  await h.event("session.metadata.updated", { sessionID: "ses_main", metadata: inflight })
+  // Another failure of the same session lands while the dialog is being closed.
+  await h.event("session.execution.failed", { sessionID: "ses_main", error: ERROR })
+  await new Promise((resolve) => setTimeout(resolve, 200))
+  const pending = [...h.forms.values()].filter((form) => form.sessionID === "ses_main" && form.state.status === "pending")
+  assert.equal(pending.length, 1, "one dialog, not one per failure")
+  assert.notEqual(pending[0].id, first.id)
+  await h.reply(pending[0].id, { action: "stop" })
+  await h.until(() => h.controller.pending().length === 0, "settled")
+})
+
+test("the claim, not the session's model, decides a takeover across failures", async (t) => {
+  const h = harness(t)
+  // A fresh switching claim and a new execution: taken over, no dialog.
+  h.sessions.ses_main.metadata = switching()
+  await h.event("session.execution.failed", { sessionID: "ses_main", error: ERROR })
+  await new Promise((resolve) => setTimeout(resolve, 10))
+  await h.event("session.execution.started", { sessionID: "ses_main" })
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  assert.equal(h.of("form.create").length, 0)
+
+  // The resumed execution fails again with the claim long gone and the session
+  // on the new model: nothing vouches for a resume, so the user is asked.
+  h.sessions.ses_main.model = NEXT_MODEL
+  h.sessions.ses_main.metadata = switching(Date.now() - CLAIM_TTL_MS - 1)
+  await h.event("session.execution.failed", { sessionID: "ses_main", error: ERROR })
+  const form = await h.until(() => h.pendingForm("ses_main"), "dialog")
+  await h.reply(form.id, { action: "stop" })
 })
 
 test("a reactive failure whose session cannot be read still asks", async (t) => {
@@ -1203,22 +1426,6 @@ test("a reactive failure whose session cannot be read still asks", async (t) => 
   const form = await h.until(() => h.pendingForm("ses_main"), "dialog")
   assert.equal(h.of("form.create").length, 1)
   assert.ok(h.logs.some((line) => line.includes("database locked")))
-  await h.reply(form.id, { action: "stop" })
-})
-
-test("the failed step's tracked model is cleared after a fallback takeover", async (t) => {
-  const h = harness(t)
-  await h.event("session.step.started", { sessionID: "ses_main", model: MODEL })
-  h.sessions.ses_main.model = NEXT_MODEL
-  await h.event("session.execution.failed", { sessionID: "ses_main", error: ERROR })
-  await new Promise((resolve) => setTimeout(resolve, 20))
-  assert.equal(h.of("form.create").length, 0)
-
-  // Without a new step.started the failure's model is the session's current
-  // model; a stale step model would wrongly suppress this dialog.
-  await h.event("session.execution.failed", { sessionID: "ses_main", error: ERROR })
-  const form = await h.until(() => h.pendingForm("ses_main"), "dialog")
-  assert.equal(h.of("form.create").length, 1)
   await h.reply(form.id, { action: "stop" })
 })
 
@@ -1319,7 +1526,7 @@ test("the context hook strips triggers and sets aside deferred reports", (t) => 
   const report = {
     id: "msg_r",
     role: "user",
-    content: "<background-result>",
+    content: text("<background-result>"),
     metadata: { source: "subagent", childID: "ses_child", state: "error" },
   }
   const context = {
@@ -1328,16 +1535,22 @@ test("the context hook strips triggers and sets aside deferred reports", (t) => 
     model: MODEL,
     system: [],
     messages: [
-      { id: "msg_u", role: "user", content: "prompt" },
-      { id: "msg_t", role: "user", content: TRIGGER_TEXT, metadata: { [MARKER]: { trigger: true } } },
+      { id: "msg_u", role: "user", content: text("prompt") },
+      { id: "msg_t", role: "user", content: text(TRIGGER_TEXT), metadata: { [MARKER]: { trigger: true } } },
       report,
     ],
     options: {},
   }
   h.controller.handleContext(context)
   assert.equal(context.messages.length, 2)
-  assert.equal(context.messages[0].content, "prompt")
-  assert.equal(context.messages[1].content, strings("en").placeholder)
+  assert.deepEqual(context.messages[0].content, text("prompt"))
+  assert.deepEqual(context.messages[1].content, text(strings("en").placeholder))
+  assert.deepEqual(
+    context.messages.map((message) => message.content.map((part) => part.text)),
+    [["prompt"], [strings("en").placeholder]],
+    "the rewritten context remains consumable by OpenCode's content.map path",
+  )
+  assert.deepEqual(report.content, text("<background-result>"), "the original report is unchanged")
 })
 
 test("the context hook leaves a context it does not need to touch", (t) => {
@@ -1354,18 +1567,22 @@ test("the context hook replaces a deferred report followed by a synthetic notice
   const notice = {
     id: "msg_n",
     role: "user",
-    content: "model-fallback: switched session ses_main",
+    content: text("model-fallback: switched session ses_main"),
     metadata: { "model-fallback": { notice: true } },
   }
   const context = {
     sessionID: "ses_main",
-    messages: [{ id: "msg_u", role: "user", content: "prompt" }, { ...REPORT }, notice],
+    messages: [{ id: "msg_u", role: "user", content: text("prompt") }, { ...REPORT }, notice],
   }
   h.controller.handleContext(context)
   assert.equal(context.messages.length, 3)
-  assert.equal(context.messages[0].content, "prompt")
-  assert.equal(context.messages[1].content, strings("en").placeholder)
+  assert.deepEqual(context.messages[0].content, text("prompt"))
+  assert.deepEqual(context.messages[1].content, text(strings("en").placeholder))
   assert.equal(context.messages[2], notice)
+  assert.deepEqual(
+    context.messages.map((message) => message.content.map((part) => part.text)),
+    [["prompt"], [strings("en").placeholder], ["model-fallback: switched session ses_main"]],
+  )
 })
 
 test("zh-CN strings reach the dialog", async (t) => {

@@ -10,7 +10,6 @@ export function createState() {
         decided: new Set(),
         released: new Set(),
         stripFailedResponse: new Set(),
-        popped: new Set(),
     };
 }
 export function createHold(state, input) {

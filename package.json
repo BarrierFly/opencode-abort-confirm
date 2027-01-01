@@ -1,6 +1,6 @@
 {
   "name": "opencode-abort-confirm",
-  "version": "1.2.0",
+  "version": "1.4.0",
   "description": "Ask before an OpenCode 2 session aborts: continue as-is, continue on another model, or stop. A held or continued subagent does not wake its main agent; a stopped one reports as usual.",
   "type": "module",
   "main": "./dist/index.js",
@@ -19,6 +19,7 @@
     "dist",
     "README.md",
     "README.zh-CN.md",
+    "VERIFICATION-2027-01-01.md",
     "LICENSE"
   ],
   "scripts": {
@@ -27,6 +28,7 @@
     "test": "node --test",
     "check": "npm run typecheck && npm test && npm run build",
     "test:integration": "npm run build && node scripts/integration.mjs",
+    "test:interop": "node --test --test-timeout=15000 scripts/fallback-interop.mjs",
     "prepack": "npm run build"
   },
   "dependencies": {

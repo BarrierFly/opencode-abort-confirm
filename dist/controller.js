@@ -7,20 +7,29 @@
  * 1. The session `retry` hook. It runs inside the failing step before the
  *    execution ends. Holding there keeps the session busy, so a subagent
  *    reports nothing to its parent until the user decides. The hook asks
- *    when OpenCode gives up (`decision.retry === false`) or on the last
- *    attempt its retry policy still schedules.
+ *    only when OpenCode gives up (`decision.retry === false`), never while
+ *    OpenCode or an earlier plugin still schedules a retry.
  * 2. `session.execution.failed`, for failures that never reach the hook
  *    (output-limit and empty-response exhaustion, compaction failures,
  *    certificate errors, a spent retry budget). The execution has ended by
  *    then; "continue" starts a new execution that reproduces the failed
  *    request, and a subagent's report is set aside in the parent's context.
+ *    A provider failure is first handed to model-fallback through the claim it
+ *    publishes in the session metadata. The claim is the only evidence of a
+ *    takeover: the session's model having changed is not one, since a manual
+ *    switch or a global fallback of another session moves models without
+ *    waking this session. So a hidden wait ends in a new execution (nothing
+ *    more to ask), or in the dialog when the claim is declined or expires.
  *
  * Event handling never awaits a dialog: the event loop must keep serving
- * other sessions while one dialog is open.
+ * other sessions while one dialog is open. It does await session reads, and
+ * the session can move on meanwhile; every write that follows such an await
+ * is checked against the session's lifecycle first, so a late handler never
+ * reinstates a set-aside that a newer execution has already ended.
  */
 import { CLAIM_TTL_MS, FORM_POLL_MS } from "./constants.js";
 import { buildFormFields, buildFormMetadata, parseAnswer } from "./form.js";
-import { sameRef, toRef } from "./model.js";
+import { toRef } from "./model.js";
 import { applyContext, isTrigger } from "./report.js";
 import { MARKER, MODEL_FALLBACK_KEY, PHASE_ASKING, PHASE_AWAITING_MODEL, PHASE_PARKED, TRIGGER_TEXT } from "./shared.js";
 import { createHold, createState } from "./state.js";
@@ -32,12 +41,20 @@ export function createController(deps) {
     const state = createState();
     const formWaiters = new Map();
     const timers = new Set();
-    /** The model of each session's current (or most recent) step, from `session.step.started`. */
-    const stepModels = new Map();
+    /**
+     * Per session, how many times it moved on (a new failure, execution, step,
+     * scheduled retry or user prompt, or an execution that ended some other way
+     * than failing) and how many executions ended that way. Both are read around
+     * awaits: a handler that was suspended while the session moved on must not
+     * write bookkeeping that is already out of date.
+     */
+    const lifecycle = new Map();
     /** Reactive failures waiting for model-fallback's claim to resolve. */
     const reactions = new Map();
     /** Retry hooks still reading their session before a dialog can be created. */
     const pendingRetries = new Map();
+    /** The fresh `switching` claim that closed each hold's dialog, when one did. */
+    const closedByClaim = new WeakMap();
     let disposed = false;
     // -----------------------------------------------------------------------
     // Helpers
@@ -118,6 +135,22 @@ export function createController(deps) {
     function show(sessionID) {
         state.deferred.delete(sessionID);
         state.decided.delete(sessionID);
+    }
+    /** Counts an event after which earlier failure bookkeeping is out of date. */
+    function moved(sessionID, ended = false) {
+        const counts = lifecycle.get(sessionID) ?? { moved: 0, ended: 0 };
+        counts.moved += 1;
+        if (ended)
+            counts.ended += 1;
+        lifecycle.set(sessionID, counts);
+    }
+    /** A copy of the counters as they stand; the live record changes in place. */
+    function snapshot(sessionID) {
+        return { ...(lifecycle.get(sessionID) ?? { moved: 0, ended: 0 }) };
+    }
+    /** Whether an execution of the session ended some other way than failing since `seen`. */
+    function endedSince(sessionID, seen) {
+        return (lifecycle.get(sessionID)?.ended ?? 0) !== seen.ended;
     }
     /** Stops a reactive failure that is still waiting for the fallback claim. */
     function cancelReaction(sessionID, reason) {
@@ -273,11 +306,8 @@ export function createController(deps) {
         if (!isRecord(error) || isAbort(error))
             return;
         const decision = event.decision;
-        const givesUp = isRecord(decision) && decision.retry === false;
-        const lastAttempt = !givesUp && event.attempt >= config.lastAttempt && !state.popped.has(sessionID);
-        if (!givesUp && !lastAttempt)
+        if (!isRecord(decision) || decision.retry !== false)
             return;
-        state.popped.add(sessionID);
         const pending = { cancelled: false };
         pendingRetries.set(sessionID, pending);
         let info;
@@ -362,9 +392,10 @@ export function createController(deps) {
     /**
      * Waits for a fresh `switching` claim to resolve, without polling: the gate
      * wakes on `session.metadata.updated` (a fresh `declined` claim asks, a
-     * refreshed `switching` claim extends the deadline), on a model switch
-     * (takeover), on lifecycle cancellations, and once the claim's TTL runs out
-     * (treated as no claim, so the dialog opens).
+     * refreshed `switching` claim extends the deadline), on lifecycle
+     * cancellations, and once the claim's TTL runs out (treated as no claim, so
+     * the dialog opens). A model switch does not end the wait: it is the
+     * fallback's switch landing, not proof that the session was resumed.
      */
     async function waitForClaim(sessionID, reaction) {
         for (;;) {
@@ -372,15 +403,6 @@ export function createController(deps) {
                 return "cancelled";
             if (reaction.declined)
                 return "ask";
-            if (reaction.checkModel) {
-                reaction.checkModel = false;
-                const fresh = await getSession(sessionID, { quiet: true });
-                if (disposed || reaction.gate.cancelled)
-                    return "cancelled";
-                if (switchedModel(fresh, reaction.failedModel))
-                    return "cancelled";
-                continue;
-            }
             const claim = reaction.claim;
             if (!claim)
                 return "ask";
@@ -392,9 +414,48 @@ export function createController(deps) {
                 return "cancelled";
         }
     }
+    /**
+     * Hands a provider failure to model-fallback and returns once this plugin
+     * should ask, with the session as it was last read (which may be nothing,
+     * when the session could not be read). Returns undefined when nothing is to
+     * be asked: the session moved on while waiting (its new execution, step,
+     * scheduled retry or prompt, or an execution that ended some other way), it
+     * was deleted, or the plugin was disposed.
+     *
+     * `claim` is the claim that just closed a dialog, when one did; otherwise
+     * the claim is read from the session snapshot, with one re-read in case it
+     * landed just after the snapshot was taken.
+     */
+    async function handToFallback(sessionID, info, claim) {
+        const gate = new ReactionGate();
+        const reaction = { gate, declined: false };
+        reactions.set(sessionID, reaction);
+        try {
+            let current = claim ?? freshClaim(info?.metadata);
+            if (current?.state !== "switching") {
+                const recheck = await getSession(sessionID, { quiet: true });
+                if (disposed || gate.cancelled)
+                    return undefined;
+                if (recheck)
+                    info = recheck;
+                current = freshClaim(info?.metadata);
+            }
+            if (current?.state !== "switching")
+                return { info };
+            reaction.claim = current;
+            const waited = await waitForClaim(sessionID, reaction);
+            if (waited === "cancelled" || gate.cancelled || disposed)
+                return undefined;
+            return { info };
+        }
+        finally {
+            forgetReaction(sessionID, gate);
+        }
+    }
     async function onExecutionFailed(sessionID, error) {
-        const stepModel = stepModels.get(sessionID);
-        stepModels.delete(sessionID);
+        // This failure supersedes whatever an earlier handler of the session still
+        // has in flight, so it counts as the session moving on for that handler.
+        moved(sessionID);
         state.stripFailedResponse.delete(sessionID);
         if (state.released.has(sessionID)) {
             // The user stopped this session on purpose; its report is already handled.
@@ -408,6 +469,7 @@ export function createController(deps) {
             show(sessionID);
             return;
         }
+        const seen = snapshot(sessionID);
         const gate = new ReactionGate();
         const reaction = { gate, declined: false };
         reactions.set(sessionID, reaction);
@@ -418,6 +480,14 @@ export function createController(deps) {
             aborted === "deleted" ||
             aborted === "superseded" ||
             aborted === "ended") {
+            forgetReaction(sessionID, gate);
+            return;
+        }
+        // A newer execution of this session already ended while it was being read,
+        // for example a fallback resume that succeeded. Its own report stands; the
+        // failure report must not be set aside again behind it, with no event left
+        // to uncover either.
+        if (endedSince(sessionID, seen)) {
             forgetReaction(sessionID, gate);
             return;
         }
@@ -432,70 +502,59 @@ export function createController(deps) {
             return;
         }
         if (gate.cancelled) {
-            // A new step or execution already took over while the session was read.
+            // A new execution is running since the session was read; it keeps the
+            // set-aside and settles it when it ends.
             forgetReaction(sessionID, gate);
             return;
         }
-        let failedModel = stepModel ?? toRef(info?.model);
-        // Only provider failures are in model-fallback's reactive domain; every
-        // other failure goes straight to the dialog.
-        if (isProviderFailure(error)) {
-            // If the session already switched off the failed step's model,
-            // model-fallback (or a manual switch) took over: ask nothing.
-            if (switchedModel(info, failedModel)) {
-                forgetReaction(sessionID, gate);
-                return;
-            }
-            let claim = freshClaim(info?.metadata);
-            if (claim?.state !== "switching") {
-                // One re-read right before creating the hold, in case the fallback
-                // claim landed just after the snapshot was taken.
-                const recheck = await getSession(sessionID, { quiet: true });
-                if (disposed || gate.cancelled) {
-                    forgetReaction(sessionID, gate);
-                    return;
-                }
-                if (recheck)
-                    info = recheck;
-                failedModel = failedModel ?? toRef(info?.model);
-                if (switchedModel(info, failedModel)) {
-                    forgetReaction(sessionID, gate);
-                    return;
-                }
-                claim = freshClaim(info?.metadata);
-            }
-            if (claim?.state === "switching" && !gate.cancelled) {
-                reaction.claim = claim;
-                reaction.failedModel = failedModel ?? toRef(info?.model);
-                const waited = await waitForClaim(sessionID, reaction);
-                if (waited === "cancelled" || gate.cancelled || disposed) {
-                    forgetReaction(sessionID, gate);
-                    return;
-                }
-            }
-        }
         forgetReaction(sessionID, gate);
-        const model = toRef(info?.model);
-        const hold = createHold(state, {
-            sessionID,
-            kind: "reactive",
-            error: isRecord(error) ? error : { type: "unknown", message: "" },
-            ...(model ? { model } : {}),
-            ...(info ? { session: info } : {}),
-            now: now(),
-        });
-        let outcome;
-        try {
-            outcome = await decide(hold);
+        let claim;
+        for (;;) {
+            // Only provider failures are in model-fallback's reactive domain; every
+            // other failure goes straight to the dialog.
+            if (isProviderFailure(error)) {
+                const settled = await handToFallback(sessionID, info, claim);
+                if (!settled)
+                    return;
+                info = settled.info;
+            }
+            const model = toRef(info?.model);
+            const hold = createHold(state, {
+                sessionID,
+                kind: "reactive",
+                error: isRecord(error) ? error : { type: "unknown", message: "" },
+                ...(model ? { model } : {}),
+                ...(info ? { session: info } : {}),
+                now: now(),
+            });
+            const before = lifecycle.get(sessionID)?.moved ?? 0;
+            let outcome;
+            try {
+                outcome = await decide(hold);
+            }
+            catch (caught) {
+                log(`could not ask about session ${sessionID}: ${describe(caught)}`);
+                outcome = { type: "error" };
+            }
+            // A fresh switching claim closed the dialog so the user cannot answer
+            // while a fallback lands. That is not a takeover yet: unless the session
+            // moved on meanwhile, the claim is watched, and the dialog opens again
+            // if no new execution starts before it expires.
+            const closing = closedByClaim.get(hold);
+            if (outcome.type === "abandoned" && closing) {
+                if (state.holds.get(sessionID) === hold)
+                    state.holds.delete(sessionID);
+                if ((lifecycle.get(sessionID)?.moved ?? 0) !== before)
+                    return;
+                claim = closing;
+                continue;
+            }
+            await settleReactive(hold, outcome);
+            // A later failure of the same session may already have opened its own dialog.
+            if (state.holds.get(sessionID) === hold)
+                state.holds.delete(sessionID);
+            return;
         }
-        catch (caught) {
-            log(`could not ask about session ${sessionID}: ${describe(caught)}`);
-            outcome = { type: "error" };
-        }
-        await settleReactive(hold, outcome);
-        // A later failure of the same session may already have opened its own dialog.
-        if (state.holds.get(sessionID) === hold)
-            state.holds.delete(sessionID);
     }
     async function settleReactive(hold, outcome) {
         switch (outcome.type) {
@@ -569,12 +628,10 @@ export function createController(deps) {
             case "session.execution.started":
                 if (!sessionID)
                     return;
-                // A new execution starts with a fresh last-attempt allowance. A report
-                // set aside stays set aside: it is already in the parent's inbox, and
-                // the new execution may be the prompt that released a parked subagent.
-                state.popped.delete(sessionID);
+                // A report set aside stays set aside: it is already in the parent's
+                // inbox, and the new execution may be the prompt that released a parked subagent.
                 state.released.delete(sessionID);
-                stepModels.delete(sessionID);
+                moved(sessionID);
                 cancelReaction(sessionID, "started");
                 release(sessionID);
                 return;
@@ -584,7 +641,7 @@ export function createController(deps) {
                 show(sessionID);
                 state.released.delete(sessionID);
                 state.stripFailedResponse.delete(sessionID);
-                stepModels.delete(sessionID);
+                moved(sessionID, true);
                 cancelReaction(sessionID, "ended");
                 release(sessionID);
                 return;
@@ -594,7 +651,7 @@ export function createController(deps) {
                     show(sessionID);
                     state.released.delete(sessionID);
                     state.stripFailedResponse.delete(sessionID);
-                    stepModels.delete(sessionID);
+                    moved(sessionID, true);
                     cancelReaction(sessionID, "ended");
                     release(sessionID);
                 }
@@ -603,6 +660,7 @@ export function createController(deps) {
                 // OpenCode scheduled a retry for this session; any dialog about the
                 // failed step is no longer needed and decides nothing new.
                 if (sessionID) {
+                    moved(sessionID);
                     cancelReaction(sessionID, "started");
                     release(sessionID);
                 }
@@ -617,15 +675,9 @@ export function createController(deps) {
             case "session.step.started":
                 if (!sessionID)
                     return;
-                {
-                    const model = toRef(data.model);
-                    if (model)
-                        stepModels.set(sessionID, model);
-                    else
-                        stepModels.delete(sessionID);
-                }
                 // A new step on this session supersedes any failure still waiting and
                 // means a dialog about an earlier failure is no longer needed.
+                moved(sessionID);
                 cancelReaction(sessionID, "started");
                 release(sessionID);
                 return;
@@ -644,34 +696,21 @@ export function createController(deps) {
                 if (sessionID && data.finish !== "error" && !state.decided.has(sessionID))
                     state.deferred.delete(sessionID);
                 return;
-            case "session.model.selected": {
-                if (sessionID) {
-                    cancelPendingRetry(sessionID);
-                    const reaction = reactions.get(sessionID);
-                    if (reaction) {
-                        const selected = toRef(data.model);
-                        if (selected && reaction.failedModel && !sameRef(selected, reaction.failedModel)) {
-                            cancelReaction(sessionID, "takeover");
-                        }
-                        else if (!selected) {
-                            reaction.checkModel = true;
-                            reaction.gate.wake();
-                        }
-                    }
-                }
+            case "session.model.selected":
+                // A model switch alone is not a takeover: it neither ends a hidden wait
+                // nor closes a dialog, since a manual switch, or a global fallback of
+                // another session, moves the model without waking this session. Only
+                // a new execution proves a resume; a claim's expiry bounds the wait
+                // otherwise, and a dialog stays until the session moves on or is answered.
                 if (hold && hold.phase === PHASE_AWAITING_MODEL)
                     hold.signals.push("model-selected");
-                // The model changed while the dialog was open (another window or a
-                // fallback plugin took over): close it without deciding anything new.
-                else if (hold && hold.phase === PHASE_ASKING && sessionID)
-                    release(sessionID);
                 return;
-            }
             case "session.metadata.updated":
                 onMetadata(sessionID, data.metadata);
                 return;
             case "session.inbox.enqueued":
                 if (sessionID && isRecord(data.item) && data.item.type === "user") {
+                    moved(sessionID);
                     cancelReaction(sessionID, "started");
                     cancelPendingRetry(sessionID);
                 }
@@ -682,12 +721,11 @@ export function createController(deps) {
                 if (!sessionID)
                     return;
                 cancelReaction(sessionID, "deleted");
-                stepModels.delete(sessionID);
+                lifecycle.delete(sessionID);
                 release(sessionID, { cancel: false });
                 show(sessionID);
                 state.released.delete(sessionID);
                 state.stripFailedResponse.delete(sessionID);
-                state.popped.delete(sessionID);
                 return;
             default:
         }
@@ -696,7 +734,8 @@ export function createController(deps) {
      * Applies the claim model-fallback publishes under
      * `session.metadata["model-fallback"]`. A fresh `switching` claim extends a
      * hidden wait and silently closes an open dialog so the user cannot answer
-     * while the switch lands; a fresh `declined` claim lets a hidden wait ask.
+     * while the switch lands (a reactive handler then watches the claim, see
+     * `onExecutionFailed`); a fresh `declined` claim lets a hidden wait ask.
      * Claims are read from the event's metadata only; any other shape is ignored.
      */
     function onClaimMetadata(sessionID, metadata) {
@@ -710,8 +749,10 @@ export function createController(deps) {
                 reaction.gate.wake();
             }
             const hold = state.holds.get(sessionID);
-            if (hold && (hold.phase === PHASE_ASKING || hold.phase === PHASE_AWAITING_MODEL))
+            if (hold && (hold.phase === PHASE_ASKING || hold.phase === PHASE_AWAITING_MODEL)) {
+                closedByClaim.set(hold, claim);
                 release(sessionID);
+            }
             return;
         }
         const reaction = reactions.get(sessionID);
@@ -799,7 +840,7 @@ export function createController(deps) {
             for (const pending of pendingRetries.values())
                 pending.cancelled = true;
             pendingRetries.clear();
-            stepModels.clear();
+            lifecycle.clear();
             for (const timer of timers)
                 clearTimeout(timer);
             timers.clear();
@@ -812,7 +853,6 @@ export function createController(deps) {
             state.decided.clear();
             state.released.clear();
             state.stripFailedResponse.clear();
-            state.popped.clear();
             formWaiters.clear();
         },
     };
@@ -824,12 +864,6 @@ function isAbort(error) {
 /** Only provider failures are in model-fallback's reactive coordination domain. */
 function isProviderFailure(error) {
     return isRecord(error) && typeof error.type === "string" && error.type.startsWith("provider.");
-}
-function switchedModel(info, failedModel) {
-    if (!failedModel)
-        return false;
-    const current = toRef(info?.model);
-    return Boolean(current && !sameRef(current, failedModel));
 }
 /** Reads `metadata["model-fallback"].claim`; anything else is ignored. */
 function readClaim(metadata) {
@@ -887,8 +921,8 @@ function describe(error) {
 }
 /**
  * Cancellation/wake gate of one reactive failure that is waiting for
- * model-fallback's claim. `wait` resolves for a wake-up (claim or model
- * event), a cancellation (lifecycle event, deletion, dispose) or timeout.
+ * model-fallback's claim. `wait` resolves for a wake-up (a claim event), a
+ * cancellation (lifecycle event, deletion, dispose) or timeout.
  */
 class ReactionGate {
     cancelled = false;

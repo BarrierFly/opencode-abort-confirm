@@ -6,8 +6,6 @@
  * with the default instead of crashing the plugin.
  */
 
-import { DEFAULT_LAST_ATTEMPT } from "./constants.ts"
-
 export type Language = "en" | "zh-CN"
 
 export const LANGUAGES: readonly Language[] = ["en", "zh-CN"]
@@ -26,13 +24,6 @@ export interface Config {
    * point of the plugin in interactive use. Set a value for unattended runs.
    */
   timeoutMs: number
-  /**
-   * The retry-hook attempt number from which the plugin treats the step as
-   * "about to be given up" even though OpenCode still schedules one more
-   * attempt. 11 is the last hook call of OpenCode 2.6.x's general retry
-   * policy, which retries ten times.
-   */
-  lastAttempt: number
   /** Whether the TUI model picker lists reasoning variants as separate entries. */
   includeVariants: boolean
 }
@@ -67,13 +58,6 @@ export function resolveConfig(options: unknown): ResolvedConfig {
     else warnings.push(`timeoutMs must be a non-negative number; using ${DEFAULT_TIMEOUT_MS}`)
   }
 
-  let lastAttempt = DEFAULT_LAST_ATTEMPT
-  if (input.lastAttempt !== undefined) {
-    const raw = input.lastAttempt
-    if (typeof raw === "number" && Number.isInteger(raw) && raw >= 2 && raw <= 1000) lastAttempt = raw
-    else warnings.push(`lastAttempt must be an integer between 2 and 1000; using ${DEFAULT_LAST_ATTEMPT}`)
-  }
-
   let includeVariants = true
   if (input.includeVariants !== undefined) {
     if (typeof input.includeVariants === "boolean") includeVariants = input.includeVariants
@@ -81,7 +65,7 @@ export function resolveConfig(options: unknown): ResolvedConfig {
   }
 
   return {
-    config: { enabled, language, timeoutMs, lastAttempt, includeVariants },
+    config: { enabled, language, timeoutMs, includeVariants },
     warnings,
   }
 }

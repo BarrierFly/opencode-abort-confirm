@@ -59,8 +59,6 @@ export interface State {
    * step's trailing assistant message so the model sees the request that failed.
    */
   readonly stripFailedResponse: Set<string>
-  /** Sessions whose last-attempt hold already fired during the current execution. */
-  readonly popped: Set<string>
 }
 
 export function createState(): State {
@@ -70,7 +68,6 @@ export function createState(): State {
     decided: new Set(),
     released: new Set(),
     stripFailedResponse: new Set(),
-    popped: new Set(),
   }
 }
 

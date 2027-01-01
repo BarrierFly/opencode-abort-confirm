@@ -44,10 +44,19 @@ export default {
     if (!config.enabled) return
     const t = strings(config.language)
 
-    // `form.replied` carries no metadata, so the plugin's forms are recognised
-    // when they are created and remembered by id until they are replied to.
+    // Settlement events carry no metadata. Remember observed creations, and
+    // also recognise forms synced into the store before this TUI saw them.
     const forms = new Map<string, string>()
     const pickers = new Set<Picker>()
+
+    function takeForm(id: string, sessionID: string): string | undefined {
+      const remembered = forms.get(id)
+      forms.delete(id)
+      if (remembered) return remembered
+      if (typeof sessionID !== "string" || sessionID === "global") return
+      const form = ctx.data.session.form?.list?.(sessionID)?.find((item) => item.id === id)
+      if (isRecord(form?.metadata?.[MARKER])) return sessionID
+    }
 
     /** Closes every picker of this TUI instance for `sessionID` without deciding anything. */
     function closePickers(sessionID: string): void {
@@ -76,12 +85,16 @@ export default {
       }),
       ctx.data.on("form.replied", (event) => {
         const { id, answer } = event.data
-        const sessionID = forms.get(id)
-        forms.delete(id)
-        if (!sessionID || !isRecord(answer) || answer[FIELD_ACTION] !== ACTION_CONTINUE_MODEL) return
+        const sessionID = takeForm(id, event.data.sessionID)
+        if (!sessionID) return
+        if (sessionID !== "global") refreshForm(ctx, sessionID)
+        if (!isRecord(answer) || answer[FIELD_ACTION] !== ACTION_CONTINUE_MODEL) return
         void pickModel(ctx, sessionID, t, config.includeVariants, pickers)
       }),
-      ctx.data.on("form.cancelled", (event) => forms.delete(event.data.id)),
+      ctx.data.on("form.cancelled", (event) => {
+        const sessionID = takeForm(event.data.id, event.data.sessionID)
+        if (sessionID && sessionID !== "global") refreshForm(ctx, sessionID)
+      }),
       // The held session is retrying, finished, stopped, deleted, or its model
       // changed: a picker waiting for that session is no longer needed.
       ctx.data.on("session.execution.started", closeFor),
@@ -122,8 +135,12 @@ export default {
 /**
  * A form created by the server entry is published without a location, and the
  * TUI store ignores location-less `form.created` events. Syncing the session's
- * forms from the API puts the dialog into the store, so it shows up while the
- * session is already open instead of waiting for the session to be reopened.
+ * pending forms both shows new dialogs and removes settled ones on TUI versions
+ * that also ignore location-less reply/cancel events. The host's sync cache
+ * queues an invalidated refresh behind an in-flight one, so its older snapshot
+ * cannot overwrite the final refresh.
+ * Non-global session forms are keyed by session ID alone; location only scopes
+ * global forms, which the server entry does not create and callers skip here.
  */
 function refreshForm(ctx: Context, sessionID: string): void {
   const form = ctx.data?.session?.form
@@ -132,7 +149,7 @@ function refreshForm(ctx: Context, sessionID: string): void {
     form.invalidate(sessionID)
     void Promise.resolve(form.sync(sessionID)).catch(() => {})
   } catch {
-    // The dialog still appears when the session is opened or reloaded.
+    // Reopening or reloading the session reconciles its forms if this fails.
   }
 }
 

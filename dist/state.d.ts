@@ -52,8 +52,6 @@ export interface State {
      * step's trailing assistant message so the model sees the request that failed.
      */
     readonly stripFailedResponse: Set<string>;
-    /** Sessions whose last-attempt hold already fired during the current execution. */
-    readonly popped: Set<string>;
 }
 export declare function createState(): State;
 export declare function createHold(state: State, input: {
